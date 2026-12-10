@@ -1,23 +1,14 @@
 # Lines to add to the server's docker-compose.yml. Everything else in that file stays
-# as it is. Each add-on can be used alone: leave out its lines.
+# as it is. Each add-on under addons/<feature>/ can be enabled independently.
 services:
   corescope:
-    entrypoint: ["/bin/sh", "/custom-start.sh"]
+    entrypoint: ["/bin/sh", "/addons-start.sh"]
     volumes:
-      - ./custom/start.sh:/custom-start.sh:ro
-      # naming-scheme marks
-      - ./custom/schema-badge.js:/app/public/schema-badge.js:ro
-      # repeater health: map display and the /health/ route in CoreScope's Caddy
-      - ./custom/repeater-health.js:/app/public/repeater-health.js:ro
-      - ./custom/Caddyfile:/etc/caddy/Caddyfile:ro
-
-  # repeater health service (app, API, SQLite), from github.com/carinthiamesh/carinthiamesh-repeater-check
-  # cloned next to this file: git clone https://github.com/carinthiamesh/carinthiamesh-repeater-check repeater-check
-  repeater-health:
-    build: ./repeater-check
-    restart: unless-stopped
-    environment:
-      COOLDOWN_HOURS: "6"
-    volumes:
-      - ./repeater-health-data:/data   # health.db; include in the backup
-    # no ports: only CoreScope's Caddy reaches it, over the compose network
+      - ./addons/core/start.sh:/addons-start.sh:ro
+      # naming-scheme marks (addons/schema-badge)
+      - ./addons/schema-badge/schema-badge.js:/app/public/schema-badge.js:ro
+      # local Copernicus/BEV terrain tiles (addons/alpine-terrain)
+      - ./addons/alpine-terrain/tiles:/app/public/terrain:ro
+      # optional: repeater health map badge & Caddy route (addons/repeater-health)
+      # - ./addons/repeater-health/repeater-health.js:/app/public/repeater-health.js:ro
+      # - ./addons/core/Caddyfile:/etc/caddy/Caddyfile:ro

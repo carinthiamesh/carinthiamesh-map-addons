@@ -88,19 +88,20 @@ CoreScope keeps working.
   and the country prefix in `nameOk` and `foreign`.
 - Wording and link: `LABEL`, `SHORT`, `LEGEND`, `TIP`, `URL`.
 
-After a change run `node --check custom/schema-badge.js` and `tools/check-rule.js`, then copy
+After a change run `node --check addons/schema-badge/schema-badge.js` and `addons/schema-badge/check-rule.js`, then copy
 the file to the server.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `custom/schema-badge.js` | The add-on. Served as `/schema-badge.js`. |
-| `custom/repeater-health.js` | Repeater health display. Served as `/repeater-health.js`. |
-| `custom/Caddyfile` | CoreScope's Caddy plus the route `/health/` → repeater health service. |
-| `custom/start.sh` | Container entrypoint wrapper: adds one script tag per mounted add-on to the image's own `index.html`, then runs the normal entrypoint. |
+| `addons/core/start.sh` | Container entrypoint wrapper: adds one script tag per mounted add-on to the image's own `index.html`, then runs the normal entrypoint. |
+| `addons/core/Caddyfile` | CoreScope's Caddy plus optional `/health/` route. |
+| `addons/schema-badge/schema-badge.js` | Naming-scheme check add-on. Served as `/schema-badge.js`. |
+| `addons/schema-badge/check-rule.js` | Runs the rule against the public node list and checks that the page loads the script. |
+| `addons/repeater-health/repeater-health.js` | Repeater health display. Served as `/repeater-health.js`. |
+| `addons/alpine-terrain/` | Builds SRTM1-compatible `.hgt.gz` tiles from Copernicus GLO-30 (+ optional BEV/ARSO GeoTIFF overrides) for CoreScope's `terrain.tileUrl`. |
 | `docker-compose.snippet.yml` | The lines added to the server's compose file, per add-on. |
-| `tools/check-rule.js` | Runs the rule against the public node list and checks that the page loads the script. |
 | `docs/log.md` | What was changed, when, and why. |
 
 ## How it is installed
