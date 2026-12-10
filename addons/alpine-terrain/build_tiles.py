@@ -10,6 +10,7 @@ import argparse
 import gzip
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -108,7 +109,7 @@ def build_tile(tile: str, out_dir: pathlib.Path, overrides_dir: pathlib.Path | N
         with gzip.open(tmp_gz, "wb", compresslevel=6) as gz:
             gz.write(rounded.tobytes())
 
-        os.replace(tmp_gz, out_gz)
+        shutil.move(str(tmp_gz), str(out_gz))
         print(f"[OK]   {tile} -> {out_gz} ({out_gz.stat().st_size / (1024 * 1024):.2f} MB)")
 
 
