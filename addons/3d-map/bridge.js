@@ -13,62 +13,81 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-12.2';
+  var BRIDGE_VERSION = '2026-12-12.3';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
   var REFRESH_MS = 45000;
   var ARC_FRAME_MS = 33; // ~30 fps cap
-  var PREFS_KEY = 'cs3d_prefs_v2';
+  var ORBIT_DEG_PER_SEC = 7.5; // smooth cinematic drone orbit
+  var PREFS_KEY = 'cs3d_prefs_v3';
 
   var isMobileViewport = function () {
     return window.innerWidth <= 680;
   };
 
-  var BASEMAPS = {
-    dark: {
-      label: 'Dark',
-      style: 'https://tiles.openfreemap.org/styles/dark'
-    },
-    topo: {
-      label: 'Topo',
-      style: {
-        version: 8,
-        glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
-        sources: {
-          'cs3d-topo': {
-            type: 'raster',
-            tiles: [
-              'https://a.tile.opentopomap.org/{z}/{x}/{y}.png',
-              'https://b.tile.opentopomap.org/{z}/{x}/{y}.png',
-              'https://c.tile.opentopomap.org/{z}/{x}/{y}.png'
-            ],
-            tileSize: 256,
-            maxzoom: 16,
-            attribution: '© OpenStreetMap, © OpenTopoMap (CC-BY-SA)'
-          }
-        },
-        layers: [{ id: 'cs3d-topo-layer', type: 'raster', source: 'cs3d-topo' }]
-      }
-    },
-    satellite: {
-      label: 'Satellit',
-      style: {
-        version: 8,
-        glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
-        sources: {
-          'cs3d-sat': {
-            type: 'raster',
-            tiles: [
-              'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-            ],
-            tileSize: 256,
-            maxzoom: 17,
-            attribution: '© Esri, Maxar, Earthstar Geographics'
-          }
-        },
-        layers: [{ id: 'cs3d-sat-layer', type: 'raster', source: 'cs3d-sat' }]
-      }
+  function buildRasterStyle(sourceId, tiles, maxzoom, attribution, exaggeration) {
+    return {
+      version: 8,
+      glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+      sources: (function () {
+        var s = {};
+        // Terrain source declared FIRST so DEM tiles load before/with basemap tiles
+        s['cs3d-terrain'] = {
+          type: 'raster-dem',
+          tiles: [TERRAIN_TILES],
+          tileSize: 256,
+          minzoom: 0,
+          maxzoom: 14,
+          encoding: 'terrarium'
+        };
+        s[sourceId] = {
+          type: 'raster',
+          tiles: tiles,
+          tileSize: 256,
+          maxzoom: maxzoom,
+          attribution: attribution
+        };
+        return s;
+      })(),
+      terrain: { source: 'cs3d-terrain', exaggeration: exaggeration },
+      layers: [
+        { id: sourceId + '-layer', type: 'raster', source: sourceId },
+        { id: 'cs3d-hillshade', type: 'hillshade', source: 'cs3d-terrain', paint: { 'hillshade-exaggeration': 0.25 } }
+      ]
+    };
+  }
+
+  function styleForBasemap(key) {
+    var ex = state.prefs ? state.prefs.exaggeration : 1.0;
+    if (key === 'topo') {
+      return buildRasterStyle(
+        'cs3d-topo',
+        [
+          'https://a.tile.opentopomap.org/{z}/{x}/{y}.png',
+          'https://b.tile.opentopomap.org/{z}/{x}/{y}.png',
+          'https://c.tile.opentopomap.org/{z}/{x}/{y}.png'
+        ],
+        16,
+        '© OpenStreetMap, © OpenTopoMap (CC-BY-SA)',
+        ex
+      );
     }
+    if (key === 'satellite') {
+      return buildRasterStyle(
+        'cs3d-sat',
+        ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'],
+        17,
+        '© Esri, Maxar, Earthstar Geographics',
+        ex
+      );
+    }
+    return 'https://tiles.openfreemap.org/styles/dark';
+  }
+
+  var BASEMAPS = {
+    dark: { label: 'Dark' },
+    topo: { label: 'Topo' },
+    satellite: { label: 'Satellit' }
   };
 
   function loadPrefs() {
@@ -78,7 +97,7 @@
       var p = raw && JSON.parse(raw);
       return {
         basemap: (p && BASEMAPS[p.basemap]) ? p.basemap : 'dark',
-        exaggeration: (p && isFinite(p.exaggeration)) ? Math.min(2.5, Math.max(1.0, Number(p.exaggeration))) : 1.35,
+        exaggeration: (p && isFinite(p.exaggeration)) ? Math.min(2.5, Math.max(1.0, Number(p.exaggeration))) : 1.0,
         arcsEnabled: (p && typeof p.arcsEnabled === 'boolean') ? p.arcsEnabled : true,
         labelsEnabled: (p && typeof p.labelsEnabled === 'boolean') ? p.labelsEnabled : true,
         roleFilter: (p && typeof p.roleFilter === 'string') ? p.roleFilter : 'all',
@@ -87,7 +106,7 @@
     } catch (_) {
       return {
         basemap: 'dark',
-        exaggeration: 1.35,
+        exaggeration: 1.0,
         arcsEnabled: true,
         labelsEnabled: true,
         roleFilter: 'all',
@@ -126,6 +145,10 @@
     observeTimer: null,
     losStart: null, // { key, name, coord }
     losResult: null, // { a, b, distKm, clear, maxObstructM, elevA, elevB }
+    reachData: null, // { key, name, total, bidir, maxKm, features, labelFeatures }
+    orbitActive: false,
+    orbitRaf: null,
+    orbitLastTs: 0,
     prefs: loadPrefs()
   };
 
@@ -674,6 +697,156 @@
     if (clr) clr.addEventListener('click', clearLos);
   }
 
+  // ---- 3D Repeater Reach Links (/api/nodes/<pubkey>/reach) ---------------
+  function clearReach() {
+    state.reachData = null;
+    updateReachLayers();
+    updateReachBox();
+  }
+
+  function updateReachLayers() {
+    if (!state.map) return;
+    var srcLines = state.map.getSource('cs3d-reach-lines');
+    var srcLabels = state.map.getSource('cs3d-reach-labels');
+    if (srcLines) {
+      srcLines.setData({
+        type: 'FeatureCollection',
+        features: state.reachData ? state.reachData.features : []
+      });
+    }
+    if (srcLabels) {
+      srcLabels.setData({
+        type: 'FeatureCollection',
+        features: state.reachData ? state.reachData.labelFeatures : []
+      });
+    }
+  }
+
+  function updateReachBox() {
+    if (!state.dock) return;
+    var box = state.dock.querySelector('[data-cs3d-reach-box]');
+    if (!box) return;
+    box.className = 'cs3d-los-box';
+    if (!state.reachData) {
+      box.innerHTML = '';
+      return;
+    }
+    var d = state.reachData;
+    box.classList.add('visible', 'clear');
+    box.innerHTML =
+      '<div class="cs3d-los-head"><span>Reach: ' + escHtml(d.name) + '</span>' +
+      '<button type="button" class="cs3d-icon-btn" data-cs3d-reach-clear>×</button></div>' +
+      '<div><strong>' + d.total + ' Links</strong> (' + d.bidir + ' bidir.) · Max ' + d.maxKm.toFixed(1) + ' km</div>' +
+      '<div style="opacity:.82;font-size:10px;">Türkis = bidirektional · Orange = einseitig</div>';
+    var clr = box.querySelector('[data-cs3d-reach-clear]');
+    if (clr) clr.addEventListener('click', clearReach);
+  }
+
+  async function loadRepeaterReach(pubkey, name, originCoord) {
+    if (!pubkey || !originCoord || !state.map) return;
+    try {
+      var res = await fetch('/api/nodes/' + encodeURIComponent(pubkey) + '/reach', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      var data = await res.json();
+      var links = Array.isArray(data && data.links) ? data.links : [];
+      var features = [];
+      var labelFeatures = [];
+      var bidirCount = 0;
+      var maxKm = 0;
+
+      links.slice(0, 45).forEach(function (lk) {
+        var c = coordinates(lk);
+        if (!c) return;
+        var bidir = Boolean(lk.bidir);
+        if (bidir) bidirCount++;
+        var distKm = isFinite(lk.distance_km) ? Number(lk.distance_km) : (haversine(originCoord, c) / 1000);
+        if (distKm > maxKm) maxKm = distKm;
+        var weight = Math.max(1, Math.min(4.2, 1.4 + Math.log10(Math.max(1, (lk.we_hear || 0) + (lk.they_hear || 0))) * 0.7));
+
+        features.push({
+          type: 'Feature',
+          geometry: { type: 'LineString', coordinates: [originCoord, c] },
+          properties: {
+            bidir: bidir ? 1 : 0,
+            color: bidir ? '#22d3ee' : '#f59e0b',
+            width: bidir ? weight : 1.6,
+            opacity: bidir ? 0.85 : 0.55
+          }
+        });
+
+        if (bidir && labelFeatures.length < 18) {
+          labelFeatures.push({
+            type: 'Feature',
+            geometry: {
+              type: 'Point',
+              coordinates: [(originCoord[0] + c[0]) / 2, (originCoord[1] + c[1]) / 2]
+            },
+            properties: {
+              label: distKm.toFixed(1) + ' km'
+            }
+          });
+        }
+      });
+
+      state.reachData = {
+        key: pubkey,
+        name: name || (data.node && data.node.name) || pubkey.slice(0, 10),
+        total: features.length,
+        bidir: bidirCount,
+        maxKm: maxKm,
+        features: features,
+        labelFeatures: labelFeatures
+      };
+      updateReachLayers();
+      updateReachBox();
+    } catch (err) {
+      console.warn('[corescope-3d] reach fetch failed', err);
+    }
+  }
+
+  // ---- Game-like 360° Camera Orbit ---------------------------------------
+  function stopOrbit() {
+    if (!state.orbitActive && !state.orbitRaf) return;
+    state.orbitActive = false;
+    if (state.orbitRaf) {
+      cancelAnimationFrame(state.orbitRaf);
+      state.orbitRaf = null;
+    }
+    updateOrbitButton();
+  }
+
+  function orbitStep(ts) {
+    state.orbitRaf = null;
+    if (!state.orbitActive || !state.map || document.hidden) return;
+    if (!state.orbitLastTs) state.orbitLastTs = ts;
+    var dt = Math.min(0.1, (ts - state.orbitLastTs) / 1000);
+    state.orbitLastTs = ts;
+    var nextBearing = state.map.getBearing() + ORBIT_DEG_PER_SEC * dt;
+    state.map.setBearing(nextBearing);
+    state.orbitRaf = requestAnimationFrame(orbitStep);
+  }
+
+  function startOrbit() {
+    if (!state.map) return;
+    state.orbitActive = true;
+    state.orbitLastTs = 0;
+    if (state.map.getPitch() < 45) {
+      state.map.easeTo({ pitch: 64, duration: 400 });
+    }
+    if (!state.orbitRaf) {
+      state.orbitRaf = requestAnimationFrame(orbitStep);
+    }
+    updateOrbitButton();
+  }
+
+  function updateOrbitButton() {
+    if (!state.dock) return;
+    var btn = state.dock.querySelector('[data-cs3d-orbit]');
+    if (!btn) return;
+    btn.classList.toggle('cs3d-btn-primary', state.orbitActive);
+    btn.textContent = state.orbitActive ? 'Orbit: AN' : 'Orbit';
+  }
+
   // ---- Map Layers & Nodes ------------------------------------------------
   function matchesRole(role) {
     var f = state.prefs.roleFilter;
@@ -781,10 +954,19 @@
   function flyToNode(node) {
     var coord = coordinates(node);
     if (!coord || !state.map) return;
+    stopOrbit();
+    var key = nodeKey(node);
+    var role = String(node.role || '').toLowerCase();
+    if (role === 'repeater' && key) {
+      loadRepeaterReach(key, node.name || key.slice(0, 10), coord);
+    }
+    state.map.once('moveend', function () {
+      if (state.active && state.map) startOrbit();
+    });
     state.map.flyTo({
       center: coord,
       zoom: Math.max(state.map.getZoom(), 12.2),
-      pitch: Math.max(state.map.getPitch(), 62),
+      pitch: 65,
       duration: 1100
     });
   }
@@ -811,6 +993,11 @@
         return;
       }
 
+      // Automatically show 3D Reach links when selecting a repeater
+      if (props.role === 'repeater' && props.key) {
+        loadRepeaterReach(props.key, props.name, coord);
+      }
+
       var elev = Math.round(groundElevation(coord));
       var roleColor = ROLE_COLORS[props.role] || '#8b5cf6';
       var shortKey = String(props.key || '').slice(0, 12);
@@ -830,8 +1017,14 @@
         '<div class="cs3d-pop-links">' +
           '<a class="cs3d-pop-link" href="#/nodes/' + encodeURIComponent(props.key) + '">Details →</a>' +
           healthBtn +
+          '<button type="button" class="cs3d-pop-link" data-cs3d-orbit-node>Umfliegen</button>' +
           '<button type="button" class="cs3d-pop-link" data-cs3d-start-los>Sichtlinie</button>' +
         '</div>';
+
+      wrap.querySelector('[data-cs3d-orbit-node]').addEventListener('click', function () {
+        if (state.popup) state.popup.remove();
+        flyToNode({ public_key: props.key, name: props.name, role: props.role, lat: coord[1], lon: coord[0] });
+      });
 
       wrap.querySelector('[data-cs3d-start-los]').addEventListener('click', function () {
         state.losResult = null;
@@ -896,21 +1089,9 @@
   }
 
   function makeLayers() {
-    state.terrainEnabled = false;
+    state.terrainEnabled = Boolean(state.map.getTerrain && state.map.getTerrain());
 
-    if (typeof state.map.setSky === 'function') {
-      try {
-        state.map.setSky({
-          'sky-color': '#120c2b',
-          'sky-horizon-blend': 0.45,
-          'horizon-color': '#2b1e5a',
-          'horizon-fog-blend': 0.5,
-          'fog-color': '#181136',
-          'fog-ground-blend': 0.35
-        });
-      } catch (_) {}
-    }
-
+    // Add DEM source FIRST so terrain tiles load before/with basemap tiles
     if (!state.map.getSource('cs3d-terrain')) {
       state.map.addSource('cs3d-terrain', {
         type: 'raster-dem',
@@ -930,17 +1111,87 @@
       });
     }
 
-    var onTerrainSource = function (event) {
-      if (state.terrainEnabled || !event || event.sourceId !== 'cs3d-terrain' || !event.isSourceLoaded) return;
-      state.terrainEnabled = true;
-      state.map.off('sourcedata', onTerrainSource);
-      try {
-        state.map.setTerrain({ source: 'cs3d-terrain', exaggeration: state.prefs.exaggeration });
-      } catch (error) {
-        console.warn('[corescope-3d] terrain unavailable; keeping 2D basemap', error);
+    if (!state.terrainEnabled) {
+      var enableTerrainNow = function () {
+        if (state.terrainEnabled || !state.map) return;
+        try {
+          state.map.setTerrain({ source: 'cs3d-terrain', exaggeration: state.prefs.exaggeration });
+          state.terrainEnabled = true;
+        } catch (_) {}
+      };
+      enableTerrainNow();
+      if (!state.terrainEnabled) {
+        var onTerrainSource = function (event) {
+          if (state.terrainEnabled || !event || event.sourceId !== 'cs3d-terrain' || !event.isSourceLoaded) return;
+          state.map.off('sourcedata', onTerrainSource);
+          enableTerrainNow();
+        };
+        state.map.on('sourcedata', onTerrainSource);
       }
-    };
-    state.map.on('sourcedata', onTerrainSource);
+    }
+
+    if (typeof state.map.setSky === 'function') {
+      try {
+        state.map.setSky({
+          'sky-color': '#120c2b',
+          'sky-horizon-blend': 0.45,
+          'horizon-color': '#2b1e5a',
+          'horizon-fog-blend': 0.5,
+          'fog-color': '#181136',
+          'fog-ground-blend': 0.35
+        });
+      } catch (_) {}
+    }
+
+    // 3D Repeater Reach Links (under nodes, above terrain)
+    if (!state.map.getSource('cs3d-reach-lines')) {
+      state.map.addSource('cs3d-reach-lines', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    }
+    if (!state.map.getLayer('cs3d-reach-glow')) {
+      state.map.addLayer({
+        id: 'cs3d-reach-glow',
+        type: 'line',
+        source: 'cs3d-reach-lines',
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': ['*', ['get', 'width'], 3.0],
+          'line-opacity': ['*', ['get', 'opacity'], 0.22],
+          'line-blur': 4
+        }
+      });
+    }
+    if (!state.map.getLayer('cs3d-reach-core')) {
+      state.map.addLayer({
+        id: 'cs3d-reach-core',
+        type: 'line',
+        source: 'cs3d-reach-lines',
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': ['get', 'width'],
+          'line-opacity': ['get', 'opacity']
+        }
+      });
+    }
+    if (!state.map.getSource('cs3d-reach-labels')) {
+      state.map.addSource('cs3d-reach-labels', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    }
+    if (!state.map.getLayer('cs3d-reach-dist')) {
+      state.map.addLayer({
+        id: 'cs3d-reach-dist',
+        type: 'symbol',
+        source: 'cs3d-reach-labels',
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-size': 10,
+          'text-allow-overlap': false
+        },
+        paint: {
+          'text-color': '#a5f3fc',
+          'text-halo-color': '#0f0a24',
+          'text-halo-width': 1.5
+        }
+      });
+    }
 
     if (!state.map.getSource('cs3d-los')) {
       state.map.addSource('cs3d-los', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
@@ -999,6 +1250,7 @@
       });
     }
     addArcLayer();
+    updateReachLayers();
     updateLosLayer();
   }
 
@@ -1011,7 +1263,7 @@
       makeLayers();
       updateSource();
     });
-    state.map.setStyle(BASEMAPS[key].style);
+    state.map.setStyle(styleForBasemap(key));
   }
 
   function updateDockUi() {
@@ -1049,6 +1301,7 @@
           '<input type="search" class="cs3d-search" data-cs3d-search placeholder="Node suchen & hinfliegen…">' +
           '<div class="cs3d-search-list" data-cs3d-search-list></div>' +
         '</div>' +
+        '<div class="cs3d-los-box" data-cs3d-reach-box></div>' +
         '<div class="cs3d-los-box" data-cs3d-los-box></div>' +
         '<div class="cs3d-row">' +
           '<div class="cs3d-label"><span>Karte</span></div>' +
@@ -1082,8 +1335,9 @@
         '<label class="cs3d-toggle-row"><span>Node-Namen anzeigen</span><input type="checkbox" data-cs3d-labels ' + (state.prefs.labelsEnabled ? 'checked' : '') + '></label>' +
         liveToggleHtml +
         '<div class="cs3d-actions">' +
-          '<button type="button" class="cs3d-btn" data-cs3d-reset>Nord-Reset</button>' +
-          '<button type="button" class="cs3d-btn cs3d-btn-primary" data-cs3d-exit>Zurück zu 2D</button>' +
+          '<button type="button" class="cs3d-btn" data-cs3d-orbit>Orbit</button>' +
+          '<button type="button" class="cs3d-btn" data-cs3d-reset>Nord</button>' +
+          '<button type="button" class="cs3d-btn cs3d-btn-primary" data-cs3d-exit>2D</button>' +
         '</div>' +
       '</div>';
 
@@ -1151,7 +1405,13 @@
       });
     }
 
+    dock.querySelector('[data-cs3d-orbit]').addEventListener('click', function () {
+      if (state.orbitActive) stopOrbit();
+      else startOrbit();
+    });
+
     dock.querySelector('[data-cs3d-reset]').addEventListener('click', function () {
+      stopOrbit();
       if (state.map) {
         state.map.easeTo({ pitch: 58, bearing: 0, duration: 500 });
       }
@@ -1205,6 +1465,8 @@
     parent.appendChild(dock);
     state.dock = dock;
     updateDockUi();
+    updateOrbitButton();
+    updateReachBox();
     updateLosBox();
   }
 
@@ -1247,7 +1509,7 @@
       if (!state.active || overlay !== state.overlay) return;
       state.maplibregl = maplibregl;
       var view = savedView(page);
-      var initialStyle = (BASEMAPS[state.prefs.basemap] || BASEMAPS.dark).style;
+      var initialStyle = styleForBasemap(state.prefs.basemap);
       var maxPr = isMobileViewport() ? 1.5 : 2;
 
       state.map = new maplibregl.Map({
@@ -1269,6 +1531,13 @@
       });
 
       state.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
+      // Stop auto-orbit immediately on any user camera interaction
+      ['dragstart', 'mousedown', 'touchstart', 'wheel'].forEach(function (ev) {
+        state.map.on(ev, stopOrbit);
+      });
+      state.map.once('style.load', function () {
+        makeLayers();
+      });
       state.map.on('load', function () {
         fitOverlay();
         makeLayers();
@@ -1291,12 +1560,14 @@
     if (state.refresh) clearInterval(state.refresh);
     if (state.resizeObserver) { state.resizeObserver.disconnect(); state.resizeObserver = null; }
     if (state.raf) { cancelAnimationFrame(state.raf); state.raf = null; }
+    stopOrbit();
     if (state.popup) { state.popup.remove(); state.popup = null; }
     dropRoutes(state.routes);
     state.routes = [];
     state.pulses = [];
     state.losStart = null;
     state.losResult = null;
+    state.reachData = null;
     disconnectLiveFeed();
     if (state.map) { try { state.map.remove(); } catch (_) {} }
     if (state.overlay) state.overlay.remove();
