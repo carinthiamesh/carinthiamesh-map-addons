@@ -2,21 +2,27 @@
  * CoreScope 3D Terrain Bridge (CarinthiaMesh Edition)
  * Based on dabeani/corescope-3d-map (MIT License).
  * Upgrades:
- *  - Persistent Nginx terrain tile cache support (/addons/3d/terrain/{z}/{x}/{y}.png)
- *  - Debounced DOM observer (zero idle CPU when not on #/map or #/live)
- *  - 30 fps throttled WebGL arc animation + automatic pause when tab is hidden
- *  - Basemap switcher (Dark / Topo / Satellit), live Exaggeration slider & 3D Arcs toggle
- *  - Interactive dark-glass node popups with elevation & direct CoreScope/Health links
+ *  - Prominent 1-click "3D" launch button on #/map & #/live (plus Layer Picker entry)
+ *  - Mobile-first UX: auto-collapsed dock on phones, touch-friendly pitch presets,
+ *    VCR-safe bottom spacing, capped pixelRatio & adaptive arc detail
+ *  - Basemap switcher (Dark / Topo / Satellit), Exaggeration slider, Pitch presets,
+ *    Role filter (Alle / RPT / Comp / Sonst.), Labels toggle, Node Fly-To search
+ *  - 3D Line-of-Sight (LOS) tool between any two nodes using terrain elevation sampling
+ *  - Persistent Nginx terrain tile cache (/addons/3d/terrain/{z}/{x}/{y}.png)
  */
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-12.1';
+  var BRIDGE_VERSION = '2026-12-12.2';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
   var REFRESH_MS = 45000;
-  var ARC_FRAME_MS = 33; // ~30 fps cap keeps 3D terrain pan/zoom fluid during bursts
-  var PREFS_KEY = 'cs3d_prefs_v1';
+  var ARC_FRAME_MS = 33; // ~30 fps cap
+  var PREFS_KEY = 'cs3d_prefs_v2';
+
+  var isMobileViewport = function () {
+    return window.innerWidth <= 680;
+  };
 
   var BASEMAPS = {
     dark: {
@@ -66,6 +72,7 @@
   };
 
   function loadPrefs() {
+    var defaultCollapsed = isMobileViewport();
     try {
       var raw = localStorage.getItem(PREFS_KEY);
       var p = raw && JSON.parse(raw);
@@ -73,10 +80,19 @@
         basemap: (p && BASEMAPS[p.basemap]) ? p.basemap : 'dark',
         exaggeration: (p && isFinite(p.exaggeration)) ? Math.min(2.5, Math.max(1.0, Number(p.exaggeration))) : 1.35,
         arcsEnabled: (p && typeof p.arcsEnabled === 'boolean') ? p.arcsEnabled : true,
-        collapsed: Boolean(p && p.collapsed)
+        labelsEnabled: (p && typeof p.labelsEnabled === 'boolean') ? p.labelsEnabled : true,
+        roleFilter: (p && typeof p.roleFilter === 'string') ? p.roleFilter : 'all',
+        collapsed: (p && typeof p.collapsed === 'boolean') ? p.collapsed : defaultCollapsed
       };
     } catch (_) {
-      return { basemap: 'dark', exaggeration: 1.35, arcsEnabled: true, collapsed: false };
+      return {
+        basemap: 'dark',
+        exaggeration: 1.35,
+        arcsEnabled: true,
+        labelsEnabled: true,
+        roleFilter: 'all',
+        collapsed: defaultCollapsed
+      };
     }
   }
 
@@ -92,6 +108,7 @@
     host: null,
     overlay: null,
     dock: null,
+    launchBtn: null,
     map: null,
     popup: null,
     nodes: new Map(),
@@ -107,6 +124,8 @@
     maplibregl: null,
     terrainEnabled: false,
     observeTimer: null,
+    losStart: null, // { key, name, coord }
+    losResult: null, // { a, b, distKm, clear, maxObstructM, elevA, elevB }
     prefs: loadPrefs()
   };
 
@@ -188,9 +207,39 @@
     });
   }
 
+  function ensureLaunchButton(page, host) {
+    if (!host || !host.parentElement) return;
+    var parent = host.parentElement;
+    var btn = parent.querySelector('.cs3d-launch-btn');
+    if (!btn) {
+      if (getComputedStyle(parent).position === 'static') {
+        parent.style.position = 'relative';
+      }
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cs3d-launch-btn';
+      btn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (state.active) deactivate();
+        else activate(currentPage());
+      });
+      parent.appendChild(btn);
+    }
+    btn.classList.toggle('cs3d-launch-live', page === 'live');
+    btn.classList.toggle('active', state.active);
+    btn.textContent = state.active ? '2D Karte' : '3D Ansicht';
+    btn.title = state.active ? 'Zurück zur 2D-Karte' : '3D-Geländekarte öffnen';
+    state.launchBtn = btn;
+  }
+
   function ensurePicker() {
     var page = currentPage();
-    if (page) addPickerButton(hostFor(page));
+    if (!page) return;
+    var host = hostFor(page);
+    if (!host) return;
+    addPickerButton(host);
+    ensureLaunchButton(page, host);
   }
 
   function fitOverlay() {
@@ -206,8 +255,12 @@
   }
 
   // ---- Live packet routes (3D WebGL arcs) --------------------------------
-  var HOP_MS = 520, HOLD_MS = 2400, FADE_MS = 1400, MAX_ROUTES = 64, ARC_STEPS = 22;
+  var HOP_MS = 520, HOLD_MS = 2400, FADE_MS = 1400, MAX_ROUTES = 56;
   var PULSE_MS = 1100, TRAIL = 2.4, BASE_ALPHA = 0.22;
+
+  function arcSteps() {
+    return isMobileViewport() ? 16 : 22;
+  }
 
   function typeColor(name) {
     var colors = window.TYPE_COLORS || FALLBACK_COLORS;
@@ -273,7 +326,7 @@
   function addPulse(coord, hex) {
     if (!state.prefs.arcsEnabled || document.hidden) return;
     state.pulses.push({ coord: coord, hex: hex, born: performance.now() });
-    if (state.pulses.length > 120) state.pulses.splice(0, state.pulses.length - 120);
+    if (state.pulses.length > 100) state.pulses.splice(0, state.pulses.length - 100);
     startAnimation();
   }
 
@@ -322,13 +375,13 @@
 
   function buildArcGeometry(route) {
     var MC = state.maplibregl.MercatorCoordinate;
-    var pts = [], coords = route.coords;
+    var pts = [], coords = route.coords, steps = arcSteps();
     var ground = coords.map(function (c) { return groundElevation(c) + 25; });
     for (var s = 0; s < coords.length - 1; s++) {
       var a = coords[s], b = coords[s + 1];
       var height = Math.max(350, Math.min(9000, haversine(a, b) * 0.16));
-      for (var i = s === 0 ? 0 : 1; i <= ARC_STEPS; i++) {
-        var t = i / ARC_STEPS;
+      for (var i = s === 0 ? 0 : 1; i <= steps; i++) {
+        var t = i / steps;
         var lng = a[0] + (b[0] - a[0]) * t, lat = a[1] + (b[1] - a[1]) * t;
         var alt = ground[s] + (ground[s + 1] - ground[s]) * t + height * Math.sin(Math.PI * t);
         var m = MC.fromLngLat([lng, lat], alt);
@@ -444,7 +497,7 @@
       gl.enable(gl.BLEND);
       gl.uniform2f(u.u_res, gl.drawingBufferWidth, gl.drawingBufferHeight);
       gl.uniform1f(u.u_trail, TRAIL);
-      var ratio = Math.min(window.devicePixelRatio || 1, 2);
+      var ratio = Math.min(window.devicePixelRatio || 1, isMobileViewport() ? 1.5 : 2);
       state.routes.forEach(function (r) {
         var t = routeTiming(r, now);
         if (t.done || t.head <= 0) return;
@@ -534,46 +587,100 @@
     }
   }
 
-  function makeRouteLayers() {
-    if (!state.map.getSource('cs3d-pulses')) {
-      state.map.addSource('cs3d-pulses', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-    }
-    if (!state.map.getLayer('cs3d-pulse-rings')) {
-      state.map.addLayer({
-        id: 'cs3d-pulse-rings',
-        type: 'circle',
-        source: 'cs3d-pulses',
-        paint: {
-          'circle-pitch-alignment': 'map',
-          'circle-radius': ['get', 'r'],
-          'circle-color': ['get', 'color'],
-          'circle-opacity': ['*', 0.18, ['get', 'o']],
-          'circle-stroke-color': ['get', 'color'],
-          'circle-stroke-width': 2,
-          'circle-stroke-opacity': ['get', 'o'],
-          'circle-blur': 0.15
-        }
-      });
-    }
-    if (!state.map.getLayer('cs3d-pulse-cores')) {
-      state.map.addLayer({
-        id: 'cs3d-pulse-cores',
-        type: 'circle',
-        source: 'cs3d-pulses',
-        paint: {
-          'circle-radius': 7,
-          'circle-color': '#ffffff',
-          'circle-opacity': ['get', 'core'],
-          'circle-blur': 0.8
-        }
-      });
-    }
+  // ---- Line of Sight (LOS) between 2 Nodes -------------------------------
+  function clearLos() {
+    state.losStart = null;
+    state.losResult = null;
+    updateLosLayer();
+    updateLosBox();
   }
 
-  function addArcLayer() {
-    if (state.map.getLayer('cs3d-arcs')) return;
-    try { state.map.addLayer(arcLayer); }
-    catch (error) { console.warn('[corescope-3d] 3D arc layer unavailable', error); }
+  function computeLos(a, b) {
+    var samples = 48;
+    var elevA = groundElevation(a.coord) + 10; // ~10 m mast height estimate
+    var elevB = groundElevation(b.coord) + 10;
+    var distM = haversine(a.coord, b.coord);
+    var earthR = 6371000 * (4 / 3); // k=4/3 RF effective earth radius
+    var maxObstructM = -9999;
+
+    for (var i = 1; i < samples; i++) {
+      var t = i / samples;
+      var lng = a.coord[0] + (b.coord[0] - a.coord[0]) * t;
+      var lat = a.coord[1] + (b.coord[1] - a.coord[1]) * t;
+      var d1 = distM * t;
+      var d2 = distM * (1 - t);
+      var bulge = (d1 * d2) / (2 * earthR);
+      var rayH = elevA + (elevB - elevA) * t;
+      var terrainH = groundElevation([lng, lat]) + bulge;
+      var diff = terrainH - rayH;
+      if (diff > maxObstructM) maxObstructM = diff;
+    }
+
+    state.losResult = {
+      a: a,
+      b: b,
+      distKm: distM / 1000,
+      clear: maxObstructM <= 0,
+      maxObstructM: Math.round(maxObstructM),
+      elevA: Math.round(elevA - 10),
+      elevB: Math.round(elevB - 10)
+    };
+    state.losStart = null;
+    updateLosLayer();
+    updateLosBox();
+  }
+
+  function updateLosLayer() {
+    if (!state.map || !state.map.getSource('cs3d-los')) return;
+    if (!state.losResult) {
+      state.map.getSource('cs3d-los').setData({ type: 'FeatureCollection', features: [] });
+      return;
+    }
+    var r = state.losResult;
+    state.map.getSource('cs3d-los').setData({
+      type: 'FeatureCollection',
+      features: [{
+        type: 'Feature',
+        geometry: { type: 'LineString', coordinates: [r.a.coord, r.b.coord] },
+        properties: { color: r.clear ? '#22c55e' : '#ef4444' }
+      }]
+    });
+  }
+
+  function updateLosBox() {
+    if (!state.dock) return;
+    var box = state.dock.querySelector('[data-cs3d-los-box]');
+    if (!box) return;
+    box.className = 'cs3d-los-box';
+    if (state.losStart) {
+      box.classList.add('visible');
+      box.innerHTML =
+        '<div class="cs3d-los-head"><span>Sichtlinie ab ' + escHtml(state.losStart.name) + '</span>' +
+        '<button type="button" class="cs3d-icon-btn" data-cs3d-los-clear>×</button></div>' +
+        '<div>Klicke auf einen 2. Node auf der Karte…</div>';
+    } else if (state.losResult) {
+      var r = state.losResult;
+      box.classList.add('visible', r.clear ? 'clear' : 'blocked');
+      var status = r.clear
+        ? 'Freie Sicht (Reserve ~' + Math.abs(r.maxObstructM) + ' m)'
+        : 'Gelände im Weg (~' + r.maxObstructM + ' m)';
+      box.innerHTML =
+        '<div class="cs3d-los-head"><span>' + escHtml(r.a.name) + ' ↔ ' + escHtml(r.b.name) + '</span>' +
+        '<button type="button" class="cs3d-icon-btn" data-cs3d-los-clear>×</button></div>' +
+        '<div><strong>' + r.distKm.toFixed(1) + ' km</strong> · ' + status + '</div>' +
+        '<div style="opacity:.8;font-size:10px;">Höhe: ' + r.elevA + ' m ↔ ' + r.elevB + ' m (inkl. Erdkrümmung)</div>';
+    }
+    var clr = box.querySelector('[data-cs3d-los-clear]');
+    if (clr) clr.addEventListener('click', clearLos);
+  }
+
+  // ---- Map Layers & Nodes ------------------------------------------------
+  function matchesRole(role) {
+    var f = state.prefs.roleFilter;
+    if (!f || f === 'all') return true;
+    var r = String(role || 'unknown').toLowerCase();
+    if (f === 'other') return r !== 'repeater' && r !== 'companion';
+    return r === f;
   }
 
   function featureCollection() {
@@ -581,13 +688,15 @@
     state.nodes.forEach(function (node) {
       var coord = coordinates(node);
       if (!coord) return;
+      var role = String(node.role || 'unknown').toLowerCase();
+      if (!matchesRole(role)) return;
       features.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: coord },
         properties: {
           key: nodeKey(node),
           name: String(node.name || nodeKey(node).slice(0, 10)),
-          role: String(node.role || 'unknown').toLowerCase()
+          role: role
         }
       });
     });
@@ -664,6 +773,22 @@
     } catch (_) {}
   }
 
+  function applyLabelsVisibility() {
+    if (!state.map || !state.map.getLayer('cs3d-node-labels')) return;
+    state.map.setLayoutProperty('cs3d-node-labels', 'visibility', state.prefs.labelsEnabled ? 'visible' : 'none');
+  }
+
+  function flyToNode(node) {
+    var coord = coordinates(node);
+    if (!coord || !state.map) return;
+    state.map.flyTo({
+      center: coord,
+      zoom: Math.max(state.map.getZoom(), 12.2),
+      pitch: Math.max(state.map.getPitch(), 62),
+      duration: 1100
+    });
+  }
+
   function bindNodeInteractions() {
     if (!state.map) return;
     state.map.on('mouseenter', 'cs3d-node-circles', function () {
@@ -678,6 +803,14 @@
       var props = feat.properties;
       var coord = feat.geometry && feat.geometry.coordinates;
       if (!coord) return;
+
+      // If LOS measurement is waiting for 2nd node, compute immediately!
+      if (state.losStart && state.losStart.key !== props.key) {
+        computeLos(state.losStart, { key: props.key, name: props.name, coord: coord });
+        if (state.popup) state.popup.remove();
+        return;
+      }
+
       var elev = Math.round(groundElevation(coord));
       var roleColor = ROLE_COLORS[props.role] || '#8b5cf6';
       var shortKey = String(props.key || '').slice(0, 12);
@@ -685,7 +818,8 @@
         ? '<a class="cs3d-pop-link" href="#/health/' + encodeURIComponent(props.key) + '">Health →</a>'
         : '';
 
-      var html =
+      var wrap = document.createElement('div');
+      wrap.innerHTML =
         '<div class="cs3d-pop-title">' + escHtml(props.name) + '</div>' +
         '<span class="cs3d-pop-badge" style="background:' + roleColor + '33;color:#fff;border:1px solid ' + roleColor + ';">' + escHtml(props.role) + '</span>' +
         '<div class="cs3d-pop-meta">' +
@@ -696,14 +830,69 @@
         '<div class="cs3d-pop-links">' +
           '<a class="cs3d-pop-link" href="#/nodes/' + encodeURIComponent(props.key) + '">Details →</a>' +
           healthBtn +
+          '<button type="button" class="cs3d-pop-link" data-cs3d-start-los>Sichtlinie</button>' +
         '</div>';
 
+      wrap.querySelector('[data-cs3d-start-los]').addEventListener('click', function () {
+        state.losResult = null;
+        state.losStart = { key: props.key, name: props.name, coord: coord };
+        if (state.prefs.collapsed) {
+          state.prefs.collapsed = false;
+          updateDockUi();
+        }
+        updateLosLayer();
+        updateLosBox();
+        if (state.popup) state.popup.remove();
+      });
+
       if (state.popup) state.popup.remove();
-      state.popup = new state.maplibregl.Popup({ closeButton: true, maxWidth: '260px', offset: 10 })
+      state.popup = new state.maplibregl.Popup({ closeButton: true, maxWidth: '270px', offset: 10 })
         .setLngLat(coord)
-        .setHTML(html)
+        .setDOMContent(wrap)
         .addTo(state.map);
     });
+  }
+
+  function makeRouteLayers() {
+    if (!state.map.getSource('cs3d-pulses')) {
+      state.map.addSource('cs3d-pulses', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    }
+    if (!state.map.getLayer('cs3d-pulse-rings')) {
+      state.map.addLayer({
+        id: 'cs3d-pulse-rings',
+        type: 'circle',
+        source: 'cs3d-pulses',
+        paint: {
+          'circle-pitch-alignment': 'map',
+          'circle-radius': ['get', 'r'],
+          'circle-color': ['get', 'color'],
+          'circle-opacity': ['*', 0.18, ['get', 'o']],
+          'circle-stroke-color': ['get', 'color'],
+          'circle-stroke-width': 2,
+          'circle-stroke-opacity': ['get', 'o'],
+          'circle-blur': 0.15
+        }
+      });
+    }
+    if (!state.map.getLayer('cs3d-pulse-cores')) {
+      state.map.addLayer({
+        id: 'cs3d-pulse-cores',
+        type: 'circle',
+        source: 'cs3d-pulses',
+        paint: {
+          'circle-radius': 7,
+          'circle-color': '#ffffff',
+          'circle-opacity': ['get', 'core'],
+          'circle-blur': 0.8
+        }
+      });
+    }
+  }
+
+  function addArcLayer() {
+    if (state.map.getLayer('cs3d-arcs')) return;
+    try { state.map.addLayer(arcLayer); }
+    catch (error) { console.warn('[corescope-3d] 3D arc layer unavailable', error); }
   }
 
   function makeLayers() {
@@ -737,7 +926,7 @@
         id: 'cs3d-hillshade',
         type: 'hillshade',
         source: 'cs3d-terrain',
-        paint: { 'hillshade-exaggeration': state.prefs.basemap === 'dark' ? 0.48 : 0.28 }
+        paint: { 'hillshade-exaggeration': state.prefs.basemap === 'dark' ? 0.48 : 0.25 }
       });
     }
 
@@ -753,6 +942,23 @@
     };
     state.map.on('sourcedata', onTerrainSource);
 
+    if (!state.map.getSource('cs3d-los')) {
+      state.map.addSource('cs3d-los', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    }
+    if (!state.map.getLayer('cs3d-los-line')) {
+      state.map.addLayer({
+        id: 'cs3d-los-line',
+        type: 'line',
+        source: 'cs3d-los',
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 3.5,
+          'line-opacity': 0.92,
+          'line-dasharray': [2, 1.2]
+        }
+      });
+    }
+
     makeRouteLayers();
 
     if (!state.map.getSource('cs3d-nodes')) {
@@ -764,7 +970,7 @@
         type: 'circle',
         source: 'cs3d-nodes',
         paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 4.5, 11, 6.5, 14, 8],
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 4.5, 11, 6.8, 14, 8.5],
           'circle-color': ['match', ['get', 'role'], 'repeater', '#dc2626', 'companion', '#2563eb', 'room', '#16a34a', 'sensor', '#d97706', '#8b5cf6'],
           'circle-stroke-color': '#ffffff',
           'circle-stroke-width': 1.5
@@ -778,6 +984,7 @@
         source: 'cs3d-nodes',
         minzoom: 8,
         layout: {
+          'visibility': state.prefs.labelsEnabled ? 'visible' : 'none',
           'text-field': ['get', 'name'],
           'text-size': 12,
           'text-offset': [0, 1.1],
@@ -792,6 +999,7 @@
       });
     }
     addArcLayer();
+    updateLosLayer();
   }
 
   function switchBasemap(key) {
@@ -810,9 +1018,12 @@
     if (!state.dock) return;
     state.dock.classList.toggle('collapsed', Boolean(state.prefs.collapsed));
     var toggleBtn = state.dock.querySelector('[data-cs3d-collapse]');
-    if (toggleBtn) toggleBtn.textContent = state.prefs.collapsed ? '+' : '–';
+    if (toggleBtn) toggleBtn.textContent = state.prefs.collapsed ? 'Menü' : '–';
     state.dock.querySelectorAll('[data-cs3d-bm]').forEach(function (btn) {
       btn.classList.toggle('active', btn.getAttribute('data-cs3d-bm') === state.prefs.basemap);
+    });
+    state.dock.querySelectorAll('[data-cs3d-role]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-cs3d-role') === state.prefs.roleFilter);
     });
     var exVal = state.dock.querySelector('[data-cs3d-ex-val]');
     if (exVal) exVal.textContent = state.prefs.exaggeration.toFixed(2) + '×';
@@ -820,7 +1031,7 @@
 
   function buildDock(parent) {
     var dock = document.createElement('div');
-    dock.className = 'cs3d-dock' + (state.prefs.collapsed ? ' collapsed' : '');
+    dock.className = 'cs3d-dock' + (state.page === 'live' ? ' cs3d-dock-live' : '') + (state.prefs.collapsed ? ' collapsed' : '');
     var liveToggleHtml = state.page === 'live'
       ? '<label class="cs3d-toggle-row"><span>3D Paket-Arcs</span><input type="checkbox" data-cs3d-arcs ' + (state.prefs.arcsEnabled ? 'checked' : '') + '></label>'
       : '';
@@ -829,11 +1040,16 @@
       '<div class="cs3d-dock-head">' +
         '<span class="cs3d-dock-title">3D Terrain</span>' +
         '<div class="cs3d-head-btns">' +
-          '<button type="button" class="cs3d-icon-btn" data-cs3d-collapse title="Ein-/Ausklappen">' + (state.prefs.collapsed ? '+' : '–') + '</button>' +
+          '<button type="button" class="cs3d-icon-btn" data-cs3d-collapse title="Steuerung ein-/ausklappen">' + (state.prefs.collapsed ? 'Menü' : '–') + '</button>' +
           '<button type="button" class="cs3d-icon-btn" data-cs3d-exit title="Zurück zur 2D-Karte">2D</button>' +
         '</div>' +
       '</div>' +
       '<div class="cs3d-dock-body">' +
+        '<div class="cs3d-row cs3d-search-wrap">' +
+          '<input type="search" class="cs3d-search" data-cs3d-search placeholder="Node suchen & hinfliegen…">' +
+          '<div class="cs3d-search-list" data-cs3d-search-list></div>' +
+        '</div>' +
+        '<div class="cs3d-los-box" data-cs3d-los-box></div>' +
         '<div class="cs3d-row">' +
           '<div class="cs3d-label"><span>Karte</span></div>' +
           '<div class="cs3d-seg">' +
@@ -843,12 +1059,30 @@
           '</div>' +
         '</div>' +
         '<div class="cs3d-row">' +
+          '<div class="cs3d-label"><span>Nodes filtern</span></div>' +
+          '<div class="cs3d-seg cs3d-seg-4">' +
+            '<button type="button" data-cs3d-role="all">Alle</button>' +
+            '<button type="button" data-cs3d-role="repeater">RPT</button>' +
+            '<button type="button" data-cs3d-role="companion">Comp</button>' +
+            '<button type="button" data-cs3d-role="other">Sonst</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="cs3d-row">' +
+          '<div class="cs3d-label"><span>Neigung (Tilt)</span></div>' +
+          '<div class="cs3d-seg">' +
+            '<button type="button" data-cs3d-pitch="0">Drauf 0°</button>' +
+            '<button type="button" data-cs3d-pitch="50">Schräg 50°</button>' +
+            '<button type="button" data-cs3d-pitch="72">Alpin 72°</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="cs3d-row">' +
           '<div class="cs3d-label"><span>Überhöhung</span><span data-cs3d-ex-val>' + state.prefs.exaggeration.toFixed(2) + '×</span></div>' +
           '<input type="range" class="cs3d-slider" data-cs3d-ex min="1.0" max="2.5" step="0.05" value="' + state.prefs.exaggeration + '">' +
         '</div>' +
+        '<label class="cs3d-toggle-row"><span>Node-Namen anzeigen</span><input type="checkbox" data-cs3d-labels ' + (state.prefs.labelsEnabled ? 'checked' : '') + '></label>' +
         liveToggleHtml +
         '<div class="cs3d-actions">' +
-          '<button type="button" class="cs3d-btn" data-cs3d-reset>3D-Ansicht</button>' +
+          '<button type="button" class="cs3d-btn" data-cs3d-reset>Nord-Reset</button>' +
           '<button type="button" class="cs3d-btn cs3d-btn-primary" data-cs3d-exit>Zurück zu 2D</button>' +
         '</div>' +
       '</div>';
@@ -869,11 +1103,35 @@
       });
     });
 
+    dock.querySelectorAll('[data-cs3d-role]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        state.prefs.roleFilter = btn.getAttribute('data-cs3d-role') || 'all';
+        savePrefs();
+        updateDockUi();
+        updateSource();
+      });
+    });
+
+    dock.querySelectorAll('[data-cs3d-pitch]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var p = Number(btn.getAttribute('data-cs3d-pitch'));
+        if (state.map && isFinite(p)) {
+          state.map.easeTo({ pitch: p, duration: 450 });
+        }
+      });
+    });
+
     dock.querySelector('[data-cs3d-ex]').addEventListener('input', function (e) {
       state.prefs.exaggeration = Number(e.target.value) || 1.35;
       savePrefs();
       updateDockUi();
       applyExaggeration();
+    });
+
+    dock.querySelector('[data-cs3d-labels]').addEventListener('change', function (e) {
+      state.prefs.labelsEnabled = Boolean(e.target.checked);
+      savePrefs();
+      applyLabelsVisibility();
     });
 
     var arcsChk = dock.querySelector('[data-cs3d-arcs]');
@@ -895,13 +1153,59 @@
 
     dock.querySelector('[data-cs3d-reset]').addEventListener('click', function () {
       if (state.map) {
-        state.map.easeTo({ pitch: 58, bearing: -18, duration: 500 });
+        state.map.easeTo({ pitch: 58, bearing: 0, duration: 500 });
       }
+    });
+
+    // Node Fly-To Search
+    var searchInput = dock.querySelector('[data-cs3d-search]');
+    var searchList = dock.querySelector('[data-cs3d-search-list]');
+    searchInput.addEventListener('input', function () {
+      var q = searchInput.value.trim().toLowerCase();
+      if (q.length < 2) {
+        searchList.classList.remove('open');
+        searchList.innerHTML = '';
+        return;
+      }
+      var hits = [];
+      state.nodes.forEach(function (n) {
+        var name = String(n.name || '');
+        var key = nodeKey(n);
+        if (name.toLowerCase().indexOf(q) !== -1 || key.toLowerCase().indexOf(q) !== -1) {
+          hits.push(n);
+        }
+      });
+      hits.sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || '')); });
+      hits = hits.slice(0, 8);
+      if (!hits.length) {
+        searchList.classList.remove('open');
+        searchList.innerHTML = '';
+        return;
+      }
+      searchList.innerHTML = '';
+      hits.forEach(function (n) {
+        var item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'cs3d-search-item';
+        item.innerHTML = '<span>' + escHtml(n.name || nodeKey(n).slice(0, 10)) + '</span><span class="cs3d-search-role">' + escHtml(n.role || '') + '</span>';
+        item.addEventListener('click', function () {
+          flyToNode(n);
+          searchList.classList.remove('open');
+          searchInput.value = n.name || '';
+          if (isMobileViewport()) {
+            state.prefs.collapsed = true;
+            updateDockUi();
+          }
+        });
+        searchList.appendChild(item);
+      });
+      searchList.classList.add('open');
     });
 
     parent.appendChild(dock);
     state.dock = dock;
     updateDockUi();
+    updateLosBox();
   }
 
   async function activate(page) {
@@ -918,7 +1222,7 @@
     host.classList.add('cs3d-active');
 
     var overlay = document.createElement('div');
-    overlay.className = 'corescope-3d-map';
+    overlay.className = 'corescope-3d-map' + (page === 'live' ? ' cs3d-live' : '');
     overlay.setAttribute('aria-label', '3D terrain map');
     host.parentElement.appendChild(overlay);
     state.overlay = overlay;
@@ -944,6 +1248,7 @@
       state.maplibregl = maplibregl;
       var view = savedView(page);
       var initialStyle = (BASEMAPS[state.prefs.basemap] || BASEMAPS.dark).style;
+      var maxPr = isMobileViewport() ? 1.5 : 2;
 
       state.map = new maplibregl.Map({
         container: overlay,
@@ -953,9 +1258,12 @@
         pitch: 58,
         bearing: -18,
         maxPitch: 85,
-        pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+        touchPitch: true,
+        touchZoomRotate: true,
+        dragRotate: true,
+        pixelRatio: Math.min(window.devicePixelRatio || 1, maxPr),
         fadeDuration: 0,
-        maxTileCacheSize: 256,
+        maxTileCacheSize: isMobileViewport() ? 128 : 256,
         refreshExpiredTiles: false,
         attributionControl: true
       });
@@ -987,6 +1295,8 @@
     dropRoutes(state.routes);
     state.routes = [];
     state.pulses = [];
+    state.losStart = null;
+    state.losResult = null;
     disconnectLiveFeed();
     if (state.map) { try { state.map.remove(); } catch (_) {} }
     if (state.overlay) state.overlay.remove();
@@ -999,6 +1309,7 @@
     state.active = false;
     state.terrainEnabled = false;
     state.page = state.host = state.overlay = state.dock = state.map = state.refresh = null;
+    ensurePicker();
   }
 
   function observe() {

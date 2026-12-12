@@ -1,4 +1,4 @@
-﻿/* CoreScope 3D Terrain Addon — CarinthiaMesh Dark Theme */
+﻿/* CoreScope 3D Terrain Addon — CarinthiaMesh Dark Theme (Desktop & Mobile) */
 /*
  * Based on dabeani/corescope-3d-map (MIT License).
  * Higher specificity + !important keeps the overlay pinned over the Leaflet host
@@ -13,6 +13,7 @@
   height: 100%;
   z-index: 800;
   background: #0f0a24;
+  touch-action: none;
 }
 
 /* Keep CoreScope controls above MapLibre while Leaflet panes are hidden. */
@@ -43,6 +44,25 @@
   z-index: 1001;
 }
 
+/* Prevent MapLibre's bottom-left nav control from hiding behind #vcrBar on #/live */
+.corescope-3d-map.cs3d-live .maplibregl-ctrl-bottom-left {
+  bottom: 62px !important;
+}
+
+.corescope-3d-map .maplibregl-ctrl-group {
+  background: rgba(15, 10, 36, 0.88) !important;
+  border: 1px solid rgba(167, 139, 250, 0.3) !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4) !important;
+}
+
+.corescope-3d-map .maplibregl-ctrl-group button + button {
+  border-top: 1px solid rgba(255, 255, 255, 0.12) !important;
+}
+
+.corescope-3d-map .maplibregl-ctrl-icon {
+  filter: invert(1) brightness(1.1);
+}
+
 .cs3d-option {
   display: block;
   width: 100%;
@@ -61,26 +81,79 @@
   background: rgba(139, 92, 246, 0.24);
 }
 
+/* Prominent floating 3D Quick-Launch Button on 2D #/map & #/live */
+.cs3d-launch-btn {
+  position: absolute;
+  z-index: 1002;
+  right: 54px;
+  top: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.55);
+  background: rgba(24, 16, 56, 0.9);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #f5f3ff;
+  font: 700 12px/1 system-ui, -apple-system, sans-serif;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+
+.cs3d-launch-btn:hover {
+  background: rgba(124, 58, 237, 0.92);
+  border-color: #c4b5fd;
+}
+
+.cs3d-launch-btn:active {
+  transform: scale(0.97);
+}
+
+.cs3d-launch-btn.active {
+  background: #7c3aed;
+  border-color: #ddd6fe;
+  color: #fff;
+}
+
+.cs3d-launch-btn.cs3d-launch-live {
+  right: 14px;
+  top: 56px;
+}
+
 /* Floating 3D Control Dock (bottom-right) */
 .cs3d-dock {
   position: absolute;
   z-index: 1002;
   right: 12px;
-  bottom: 12px;
+  bottom: 14px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  min-width: 220px;
-  max-width: 260px;
+  width: 262px;
+  max-width: calc(100vw - 24px);
   padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid rgba(167, 139, 250, 0.28);
-  background: rgba(15, 10, 36, 0.88);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  border-radius: 12px;
+  border: 1px solid rgba(167, 139, 250, 0.3);
+  background: rgba(15, 10, 36, 0.9);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   color: #f3f4f6;
   font: 500 12px/1.35 system-ui, -apple-system, sans-serif;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+
+.cs3d-dock.cs3d-dock-live {
+  bottom: 70px;
+}
+
+.cs3d-dock.collapsed {
+  width: auto;
+  min-width: 0;
+  padding: 7px 10px;
 }
 
 .cs3d-dock.collapsed .cs3d-dock-body {
@@ -99,35 +172,38 @@
   font-size: 12px;
   letter-spacing: 0.02em;
   color: #e9d5ff;
+  white-space: nowrap;
 }
 
 .cs3d-head-btns {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 
 .cs3d-icon-btn {
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 6px;
-  padding: 3px 7px;
-  background: rgba(255, 255, 255, 0.06);
+  padding: 4px 8px;
+  background: rgba(255, 255, 255, 0.07);
   color: #e5e7eb;
   font: 600 11px/1.2 system-ui, sans-serif;
   cursor: pointer;
 }
 
 .cs3d-icon-btn:hover {
-  background: rgba(139, 92, 246, 0.3);
-  border-color: rgba(167, 139, 250, 0.5);
+  background: rgba(139, 92, 246, 0.34);
+  border-color: rgba(167, 139, 250, 0.55);
 }
 
 .cs3d-dock-body {
   display: flex;
   flex-direction: column;
   gap: 9px;
-  padding-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  max-height: 62vh;
+  overflow-y: auto;
 }
 
 .cs3d-row {
@@ -144,10 +220,80 @@
   color: #c4b5fd;
 }
 
+.cs3d-search-wrap {
+  position: relative;
+}
+
+.cs3d-search {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 7px;
+  padding: 6px 8px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #fff;
+  font: 500 12px/1.2 system-ui, sans-serif;
+  outline: none;
+}
+
+.cs3d-search:focus {
+  border-color: #a78bfa;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.cs3d-search-list {
+  display: none;
+  margin-top: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+  border: 1px solid rgba(167, 139, 250, 0.3);
+  border-radius: 7px;
+  background: rgba(12, 8, 30, 0.96);
+}
+
+.cs3d-search-list.open {
+  display: block;
+}
+
+.cs3d-search-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 6px 8px;
+  background: transparent;
+  color: #f3f4f6;
+  font: 500 11px/1.25 system-ui, sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cs3d-search-item:last-child {
+  border-bottom: 0;
+}
+
+.cs3d-search-item:hover {
+  background: rgba(139, 92, 246, 0.28);
+}
+
+.cs3d-search-role {
+  font-size: 9px;
+  text-transform: uppercase;
+  color: #c4b5fd;
+  opacity: 0.85;
+}
+
 .cs3d-seg {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 4px;
+}
+
+.cs3d-seg-4 {
+  grid-template-columns: repeat(4, 1fr);
 }
 
 .cs3d-seg button {
@@ -216,21 +362,55 @@
   border-color: rgba(167, 139, 250, 0.65);
 }
 
+/* Line-of-Sight status banner */
+.cs3d-los-box {
+  display: none;
+  padding: 7px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  line-height: 1.35;
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  background: rgba(124, 58, 237, 0.16);
+}
+
+.cs3d-los-box.visible {
+  display: block;
+}
+
+.cs3d-los-box.clear {
+  border-color: rgba(34, 197, 94, 0.55);
+  background: rgba(22, 163, 74, 0.18);
+}
+
+.cs3d-los-box.blocked {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(220, 38, 38, 0.18);
+}
+
+.cs3d-los-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  margin-bottom: 2px;
+}
+
 /* Styled dark popup for MapLibre node clicks */
 .corescope-3d-map .maplibregl-popup-content {
-  background: rgba(15, 10, 36, 0.94);
+  background: rgba(15, 10, 36, 0.95);
   color: #f3f4f6;
-  border: 1px solid rgba(167, 139, 250, 0.35);
-  border-radius: 8px;
+  border: 1px solid rgba(167, 139, 250, 0.38);
+  border-radius: 9px;
   padding: 10px 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
   font: 500 12px/1.4 system-ui, -apple-system, sans-serif;
-  min-width: 190px;
+  min-width: 205px;
 }
 
 .corescope-3d-map .maplibregl-popup-tip {
-  border-top-color: rgba(15, 10, 36, 0.94) !important;
-  border-bottom-color: rgba(15, 10, 36, 0.94) !important;
+  border-top-color: rgba(15, 10, 36, 0.95) !important;
+  border-bottom-color: rgba(15, 10, 36, 0.95) !important;
 }
 
 .corescope-3d-map .maplibregl-popup-close-button {
@@ -266,6 +446,7 @@
 
 .cs3d-pop-links {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -277,11 +458,50 @@
   border: 1px solid rgba(167, 139, 250, 0.45);
   color: #e9d5ff;
   text-decoration: none;
-  font-size: 11px;
-  font-weight: 600;
+  font: 600 11px/1.2 system-ui, sans-serif;
+  cursor: pointer;
 }
 
 .cs3d-pop-link:hover {
-  background: rgba(124, 58, 237, 0.55);
+  background: rgba(124, 58, 237, 0.58);
   color: #fff;
+}
+
+/* Mobile-friendly layout */
+@media (max-width: 680px) {
+  .cs3d-launch-btn {
+    right: 50px;
+    top: 10px;
+    padding: 6px 10px;
+    font-size: 11px;
+  }
+
+  .cs3d-launch-btn.cs3d-launch-live {
+    right: 10px;
+    top: 52px;
+  }
+
+  .cs3d-dock {
+    right: 8px;
+    bottom: 10px;
+    width: calc(100vw - 16px);
+    max-width: 340px;
+    padding: 9px 10px;
+  }
+
+  .cs3d-dock.cs3d-dock-live {
+    bottom: 66px;
+  }
+
+  .cs3d-dock.collapsed {
+    width: auto;
+    padding: 6px 9px;
+  }
+
+  .cs3d-icon-btn,
+  .cs3d-btn,
+  .cs3d-seg button {
+    padding: 7px 6px;
+    font-size: 12px;
+  }
 }
