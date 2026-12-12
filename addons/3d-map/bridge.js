@@ -1,54 +1,68 @@
 ﻿/*
- * CoreScope 3D Terrain Bridge (CarinthiaMesh Edition)
+ * CoreScope 3D Terrain Bridge (CarinthiaMesh Game-Map Edition)
  * Based on dabeani/corescope-3d-map (MIT License).
- * Upgrades:
- *  - Prominent 1-click "3D" launch button on #/map & #/live (plus Layer Picker entry)
- *  - Mobile-first UX: auto-collapsed dock on phones, touch-friendly pitch presets,
- *    VCR-safe bottom spacing, capped pixelRatio & adaptive arc detail
- *  - Basemap switcher (Dark / Topo / Satellit), Exaggeration slider, Pitch presets,
- *    Role filter (Alle / RPT / Comp / Sonst.), Labels toggle, Node Fly-To search
- *  - 3D Line-of-Sight (LOS) tool between any two nodes using terrain elevation sampling
- *  - Persistent Nginx terrain tile cache (/addons/3d/terrain/{z}/{x}/{y}.png)
+ * Features:
+ *  - Procedural 3D WebGL Radio Towers (Health-colored beacons) & 3D Node Pins
+ *  - True airborne 3D Reach Links (cyan bidir / amber unidir) & 3D LOS Laser Beam
+ *  - Mini LOS Elevation Profile + 1st Fresnel Zone (869.618 MHz) SVG
+ *  - Playable 3D Paper-Plane ("Paket-Flug") with chase-cam, banking, trail & HUD
+ *  - WASD Drone Controls, 360° Auto-Orbit on Jump-To, Carinthia Summit Tour
+ *  - Lighting Moods (Tag / Sunset / Neon), Basemaps (Dark / Topo / Satellit), 1.0x default terrain
+ *  - Live Health integration (/api/health/repeaters) & Mobile-first responsive UX
  */
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-12.3';
+  var BRIDGE_VERSION = '2026-12-12.4';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
   var REFRESH_MS = 45000;
-  var ARC_FRAME_MS = 33; // ~30 fps cap
-  var ORBIT_DEG_PER_SEC = 7.5; // smooth cinematic drone orbit
-  var PREFS_KEY = 'cs3d_prefs_v3';
+  var ARC_FRAME_MS = 33;
+  var ORBIT_DEG_PER_SEC = 7.5;
+  var PREFS_KEY = 'cs3d_prefs_v4';
+  var EARTH_R = 6371000;
+  var FREQ_LAMBDA = 299792458 / 869618000; // ~0.3447 m (EU 869.618 MHz)
 
-  var isMobileViewport = function () {
+  function isMobileViewport() {
     return window.innerWidth <= 680;
+  }
+
+  var MOODS = {
+    day: {
+      sky: '#38bdf8', horizon: '#bae6fd', fog: '#e0f2fe',
+      skyBlend: 0.4, fogBlend: 0.3, groundBlend: 0.2, hillshade: 0.22
+    },
+    sunset: {
+      sky: '#1e1b4b', horizon: '#f97316', fog: '#4c1d95',
+      skyBlend: 0.55, fogBlend: 0.5, groundBlend: 0.35, hillshade: 0.42
+    },
+    neon: {
+      sky: '#0c0720', horizon: '#2b1e5a', fog: '#140d30',
+      skyBlend: 0.45, fogBlend: 0.5, groundBlend: 0.35, hillshade: 0.48
+    }
   };
 
   function buildRasterStyle(sourceId, tiles, maxzoom, attribution, exaggeration) {
+    var sources = {};
+    sources['cs3d-terrain'] = {
+      type: 'raster-dem',
+      tiles: [TERRAIN_TILES],
+      tileSize: 256,
+      minzoom: 0,
+      maxzoom: 14,
+      encoding: 'terrarium'
+    };
+    sources[sourceId] = {
+      type: 'raster',
+      tiles: tiles,
+      tileSize: 256,
+      maxzoom: maxzoom,
+      attribution: attribution
+    };
     return {
       version: 8,
       glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
-      sources: (function () {
-        var s = {};
-        // Terrain source declared FIRST so DEM tiles load before/with basemap tiles
-        s['cs3d-terrain'] = {
-          type: 'raster-dem',
-          tiles: [TERRAIN_TILES],
-          tileSize: 256,
-          minzoom: 0,
-          maxzoom: 14,
-          encoding: 'terrarium'
-        };
-        s[sourceId] = {
-          type: 'raster',
-          tiles: tiles,
-          tileSize: 256,
-          maxzoom: maxzoom,
-          attribution: attribution
-        };
-        return s;
-      })(),
+      sources: sources,
       terrain: { source: 'cs3d-terrain', exaggeration: exaggeration },
       layers: [
         { id: sourceId + '-layer', type: 'raster', source: sourceId },
@@ -84,11 +98,7 @@
     return 'https://tiles.openfreemap.org/styles/dark';
   }
 
-  var BASEMAPS = {
-    dark: { label: 'Dark' },
-    topo: { label: 'Topo' },
-    satellite: { label: 'Satellit' }
-  };
+  var BASEMAPS = { dark: true, topo: true, satellite: true };
 
   function loadPrefs() {
     var defaultCollapsed = isMobileViewport();
@@ -96,7 +106,8 @@
       var raw = localStorage.getItem(PREFS_KEY);
       var p = raw && JSON.parse(raw);
       return {
-        basemap: (p && BASEMAPS[p.basemap]) ? p.basemap : 'dark',
+        basemap: (p && BASEMAPS[p.basemap]) ? p.basemap : 'satellite',
+        mood: (p && MOODS[p.mood]) ? p.mood : 'neon',
         exaggeration: (p && isFinite(p.exaggeration)) ? Math.min(2.5, Math.max(1.0, Number(p.exaggeration))) : 1.0,
         arcsEnabled: (p && typeof p.arcsEnabled === 'boolean') ? p.arcsEnabled : true,
         labelsEnabled: (p && typeof p.labelsEnabled === 'boolean') ? p.labelsEnabled : true,
@@ -105,7 +116,8 @@
       };
     } catch (_) {
       return {
-        basemap: 'dark',
+        basemap: 'satellite',
+        mood: 'neon',
         exaggeration: 1.0,
         arcsEnabled: true,
         labelsEnabled: true,
@@ -116,9 +128,7 @@
   }
 
   function savePrefs() {
-    try {
-      localStorage.setItem(PREFS_KEY, JSON.stringify(state.prefs));
-    } catch (_) {}
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(state.prefs)); } catch (_) {}
   }
 
   var state = {
@@ -128,9 +138,12 @@
     overlay: null,
     dock: null,
     launchBtn: null,
+    flightHud: null,
+    flightPad: null,
     map: null,
     popup: null,
     nodes: new Map(),
+    health: new Map(), // pubkey_lower -> health row
     refresh: null,
     wsHandler: null,
     resizeObserver: null,
@@ -143,12 +156,21 @@
     maplibregl: null,
     terrainEnabled: false,
     observeTimer: null,
-    losStart: null, // { key, name, coord }
-    losResult: null, // { a, b, distKm, clear, maxObstructM, elevA, elevB }
-    reachData: null, // { key, name, total, bidir, maxKm, features, labelFeatures }
+    losStart: null,
+    losResult: null,
+    reachData: null,
     orbitActive: false,
     orbitRaf: null,
     orbitLastTs: 0,
+    tourActive: false,
+    tourTimer: null,
+    tourIdx: 0,
+    tourStops: [],
+    keys: {},
+    wasdRaf: null,
+    wasdLastTs: 0,
+    flight: null, // { active, lng, lat, alt, heading, speed, pitch, bank, trail: [], raf, lastTs, nearestName, nearestKm }
+    worldDirty: true,
     prefs: loadPrefs()
   };
 
@@ -160,10 +182,10 @@
   };
 
   var ROLE_COLORS = {
-    repeater: '#dc2626',
-    companion: '#2563eb',
-    room: '#16a34a',
-    sensor: '#d97706'
+    repeater: '#ef4444',
+    companion: '#3b82f6',
+    room: '#22c55e',
+    sensor: '#f59e0b'
   };
 
   function escHtml(str) {
@@ -189,7 +211,7 @@
       var view = raw && JSON.parse(raw);
       if (view && isFinite(view.lat) && isFinite(view.lng) && isFinite(view.zoom)) return view;
     } catch (_) {}
-    return { lat: 46.72, lng: 14.15, zoom: 9 };
+    return { lat: 46.72, lng: 14.35, zoom: 9.2 };
   }
 
   function persistView() {
@@ -224,7 +246,6 @@
       else activate(currentPage());
     });
     picker.appendChild(button);
-
     picker.addEventListener('change', function (event) {
       if (state.active && event.target && event.target.matches('input')) deactivate();
     });
@@ -235,9 +256,7 @@
     var parent = host.parentElement;
     var btn = parent.querySelector('.cs3d-launch-btn');
     if (!btn) {
-      if (getComputedStyle(parent).position === 'static') {
-        parent.style.position = 'relative';
-      }
+      if (getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
       btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'cs3d-launch-btn';
@@ -277,24 +296,7 @@
     if (state.map) { try { state.map.resize(); } catch (_) {} }
   }
 
-  // ---- Live packet routes (3D WebGL arcs) --------------------------------
-  var HOP_MS = 520, HOLD_MS = 2400, FADE_MS = 1400, MAX_ROUTES = 56;
-  var PULSE_MS = 1100, TRAIL = 2.4, BASE_ALPHA = 0.22;
-
-  function arcSteps() {
-    return isMobileViewport() ? 16 : 22;
-  }
-
-  function typeColor(name) {
-    var colors = window.TYPE_COLORS || FALLBACK_COLORS;
-    return colors[name] || FALLBACK_COLORS[name] || '#e5e7eb';
-  }
-
-  function hexRgb(hex) {
-    var m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex || '').trim());
-    return m ? [parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255] : [0.9, 0.9, 0.95];
-  }
-
+  // ---- Geometry & Math Helpers -------------------------------------------
   function coordinates(node) {
     var lat = Number(node && node.lat);
     var lon = Number(node && (node.lon != null ? node.lon : node.lng));
@@ -305,11 +307,369 @@
     return String(node.public_key || node.pubKey || node.key || node.id || '');
   }
 
+  function hexRgb(hex) {
+    var m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex || '').trim());
+    return m ? [parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255] : [0.9, 0.9, 0.95];
+  }
+
+  function groundElevation(lngLat) {
+    try {
+      var e = state.map && state.map.queryTerrainElevation(lngLat);
+      return isFinite(e) && e != null ? e : 0;
+    } catch (_) { return 0; }
+  }
+
+  function haversine(a, b) {
+    var toRad = Math.PI / 180;
+    var dLat = (b[1] - a[1]) * toRad, dLon = (b[0] - a[0]) * toRad;
+    var h = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(a[1] * toRad) * Math.cos(b[1] * toRad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return 2 * EARTH_R * Math.asin(Math.min(1, Math.sqrt(h)));
+  }
+
+  function translated(m, o) {
+    var r = Array.prototype.slice.call(m);
+    for (var i = 0; i < 4; i++) r[12 + i] = m[i] * o[0] + m[4 + i] * o[1] + m[8 + i] * o[2] + m[12 + i];
+    return new Float32Array(r);
+  }
+
+  function compile(gl, type, source) {
+    var shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    return shader;
+  }
+
+  function matchesRole(role) {
+    var f = state.prefs.roleFilter;
+    if (!f || f === 'all') return true;
+    var r = String(role || 'unknown').toLowerCase();
+    if (f === 'other') return r !== 'repeater' && r !== 'companion';
+    return r === f;
+  }
+
+  function getHealthFor(pubkey) {
+    if (!pubkey) return null;
+    return state.health.get(String(pubkey).toLowerCase()) || null;
+  }
+
+  function nodeBeaconColor(role, pubkey) {
+    if (role === 'repeater') {
+      var h = getHealthFor(pubkey);
+      if (h) {
+        if (h.status === 'online' || h.online === 1) return '#22c55e';
+        if (h.status === 'uncertain') return '#facc15';
+        return '#94a3b8';
+      }
+      return '#ef4444';
+    }
+    return ROLE_COLORS[role] || '#a78bfa';
+  }
+
+  // ---- 3D World Custom WebGL Layer (3D Towers, Airborne LOS/Reach, Paper Plane)
+  var WORLD_VS = [
+    'attribute vec3 a_pos; attribute vec4 a_col;',
+    'uniform mat4 u_matrix;',
+    'varying vec4 v_col;',
+    'void main() {',
+    '  gl_Position = u_matrix * vec4(a_pos, 1.0);',
+    '  v_col = a_col;',
+    '}'
+  ].join('\n');
+
+  var WORLD_FS = [
+    'precision mediump float;',
+    'varying vec4 v_col;',
+    'void main() {',
+    '  gl_FragColor = v_col;',
+    '}'
+  ].join('\n');
+
+  function pushTri(out, p0, p1, p2, col) {
+    out.push(
+      p0[0], p0[1], p0[2], col[0], col[1], col[2], col[3],
+      p1[0], p1[1], p1[2], col[0], col[1], col[2], col[3],
+      p2[0], p2[1], p2[2], col[0], col[1], col[2], col[3]
+    );
+  }
+
+  function pushQuad(out, a, b, c, d, col) {
+    pushTri(out, a, b, c, col);
+    pushTri(out, a, c, d, col);
+  }
+
+  // Push a 3D ribbon segment in world Mercator units (vertical + horizontal cross for visibility from any angle)
+  function pushAirRibbon(out, pts, halfW, col) {
+    for (var i = 0; i < pts.length - 1; i++) {
+      var p0 = pts[i], p1 = pts[i + 1];
+      var dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+      var len = Math.sqrt(dx * dx + dy * dy) || 1e-9;
+      var nx = (-dy / len) * halfW;
+      var ny = (dx / len) * halfW;
+      // Horizontal ribbon
+      pushQuad(out,
+        [p0[0] - nx, p0[1] - ny, p0[2]],
+        [p0[0] + nx, p0[1] + ny, p0[2]],
+        [p1[0] + nx, p1[1] + ny, p1[2]],
+        [p1[0] - nx, p1[1] - ny, p1[2]],
+        col
+      );
+      // Vertical ribbon (for side-on visibility)
+      pushQuad(out,
+        [p0[0], p0[1], p0[2] - halfW],
+        [p0[0], p0[1], p0[2] + halfW],
+        [p1[0], p1[1], p1[2] + halfW],
+        [p1[0], p1[1], p1[2] - halfW],
+        col
+      );
+    }
+  }
+
+  // Procedural 3D radio tower (pyramid mast + glowing beacon diamond on top)
+  function pushTower(out, base, rad, h, beaconRgb, isRepeater) {
+    var x = base[0], y = base[1], z = base[2];
+    if (isRepeater) {
+      var mastDark = [0.22, 0.24, 0.34, 0.96];
+      var mastLight = [0.42, 0.45, 0.62, 0.96];
+      var top = [x, y, z + h];
+      var c0 = [x - rad, y - rad, z];
+      var c1 = [x + rad, y - rad, z];
+      var c2 = [x + rad, y + rad, z];
+      var c3 = [x - rad, y + rad, z];
+      pushTri(out, c0, c1, top, mastLight);
+      pushTri(out, c1, c2, top, mastDark);
+      pushTri(out, c2, c3, top, mastLight);
+      pushTri(out, c3, c0, top, mastDark);
+
+      // Glowing beacon octahedron at mast tip
+      var br = rad * 1.15;
+      var bz = z + h + br * 0.7;
+      var bt = [x, y, bz + br * 1.2];
+      var bb = [x, y, bz - br * 1.0];
+      var b0 = [x - br, y, bz], b1 = [x, y - br, bz], b2 = [x + br, y, bz], b3 = [x, y + br, bz];
+      var bcHi = [Math.min(1, beaconRgb[0] + 0.18), Math.min(1, beaconRgb[1] + 0.18), Math.min(1, beaconRgb[2] + 0.18), 1.0];
+      var bcLo = [beaconRgb[0] * 0.85, beaconRgb[1] * 0.85, beaconRgb[2] * 0.85, 1.0];
+      pushTri(out, b0, b1, bt, bcHi); pushTri(out, b1, b2, bt, bcLo);
+      pushTri(out, b2, b3, bt, bcHi); pushTri(out, b3, b0, bt, bcLo);
+      pushTri(out, b1, b0, bb, bcLo); pushTri(out, b2, b1, bb, bcHi);
+      pushTri(out, b3, b2, bb, bcLo); pushTri(out, b0, b3, bb, bcHi);
+    } else {
+      // Compact 3D diamond pin for companion / room / sensor
+      var pr = rad * 0.82;
+      var pz = z + h * 0.55;
+      var pt = [x, y, pz + pr * 1.4];
+      var pb = [x, y, z];
+      var p0 = [x - pr, y, pz], p1 = [x, y - pr, pz], p2 = [x + pr, y, pz], p3 = [x, y + pr, pz];
+      var cHi = [beaconRgb[0], beaconRgb[1], beaconRgb[2], 0.95];
+      var cLo = [beaconRgb[0] * 0.72, beaconRgb[1] * 0.72, beaconRgb[2] * 0.72, 0.95];
+      pushTri(out, p0, p1, pt, cHi); pushTri(out, p1, p2, pt, cLo);
+      pushTri(out, p2, p3, pt, cHi); pushTri(out, p3, p0, pt, cLo);
+      pushTri(out, p1, p0, pb, cLo); pushTri(out, p2, p1, pb, cHi);
+      pushTri(out, p3, p2, pb, cLo); pushTri(out, p0, p3, pb, cHi);
+    }
+  }
+
+  // Procedural 3D Origami Paper Plane (flies along heading with realistic banking!)
+  function pushPaperPlane(out, origin, mScale, headingDeg, pitchDeg, bankDeg) {
+    var scale = 140 * mScale; // ~140 m wingspan in Mercator space so it looks crisp in chase-cam
+    var hRad = headingDeg * Math.PI / 180;
+    var pRad = pitchDeg * Math.PI / 180;
+    var bRad = bankDeg * Math.PI / 180;
+
+    // Local coordinates: +Y forward (north when heading=0 -> -MercatorY), +X right (east), +Z up
+    function xform(lx, ly, lz) {
+      // Roll (bank) around local Y
+      var rx = lx * Math.cos(bRad) - lz * Math.sin(bRad);
+      var rz = lx * Math.sin(bRad) + lz * Math.cos(bRad);
+      var ry = ly;
+      // Pitch around local X
+      var py = ry * Math.cos(pRad) - rz * Math.sin(pRad);
+      var pz = ry * Math.sin(pRad) + rz * Math.cos(pRad);
+      var px = rx;
+      // Yaw (heading: 0 = North = -y in Mercator, 90 = East = +x)
+      var wx = px * Math.cos(hRad) + py * Math.sin(hRad);
+      var wy = px * Math.sin(hRad) - py * Math.cos(hRad);
+      return [origin[0] + wx * scale, origin[1] + wy * scale, origin[2] + pz * scale];
+    }
+
+    var nose = xform(0, 1.35, 0.02);
+    var leftTip = xform(-0.95, -0.75, 0.08);
+    var rightTip = xform(0.95, -0.75, 0.08);
+    var leftFold = xform(-0.18, -0.65, 0.0);
+    var rightFold = xform(0.18, -0.65, 0.0);
+    var keel = xform(0, -0.72, -0.34);
+
+    // Upper wings (crisp white + violet highlight)
+    pushTri(out, nose, leftTip, leftFold, [0.96, 0.97, 1.0, 1.0]);
+    pushTri(out, nose, rightFold, rightTip, [0.88, 0.90, 0.98, 1.0]);
+    // Inner V-fold & keel (CarinthiaMesh purple/cyan glow)
+    pushTri(out, nose, leftFold, keel, [0.55, 0.36, 0.96, 1.0]);
+    pushTri(out, nose, keel, rightFold, [0.38, 0.65, 0.98, 1.0]);
+  }
+
+  var worldLayer = {
+    id: 'cs3d-world',
+    type: 'custom',
+    renderingMode: '3d',
+    onAdd: function (map, gl) {
+      var program = gl.createProgram();
+      gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, WORLD_VS));
+      gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, WORLD_FS));
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      this.program = program;
+      this.aPos = gl.getAttribLocation(program, 'a_pos');
+      this.aCol = gl.getAttribLocation(program, 'a_col');
+      this.uMat = gl.getUniformLocation(program, 'u_matrix');
+      this.buf = gl.createBuffer();
+      this.vao = typeof gl.createVertexArray === 'function' ? gl.createVertexArray() : null;
+    },
+    onRemove: function (map, gl) {
+      if (this.buf) gl.deleteBuffer(this.buf);
+      if (this.vao) gl.deleteVertexArray(this.vao);
+      if (this.program) gl.deleteProgram(this.program);
+    },
+    render: function (gl, args) {
+      if (!state.map || !state.maplibregl) return;
+      var MC = state.maplibregl.MercatorCoordinate;
+      var center = state.map.getCenter();
+      var originM = MC.fromLngLat([center.lng, center.lat], 0);
+      var origin = [originM.x, originM.y, originM.z];
+      var mScale = originM.meterInMercatorCoordinateUnits();
+      var zoom = state.map.getZoom();
+      // Zoom-adaptive tower sizing (never bulky when zoomed out, crisp up close)
+      var scaleFactor = Math.max(0.45, Math.min(3.5, Math.pow(2, 11.2 - zoom) * 0.55));
+      var towerH = 120 * scaleFactor * mScale;
+      var towerR = 26 * scaleFactor * mScale;
+      var ex = state.terrainEnabled ? state.prefs.exaggeration : 1.0;
+
+      var verts = [];
+      var bounds = state.map.getBounds();
+
+      // 1. 3D Towers & Pins (only within padded viewport bounds for high FPS)
+      var pad = 0.25;
+      var minLng = bounds.getWest() - pad, maxLng = bounds.getEast() + pad;
+      var minLat = bounds.getSouth() - pad, maxLat = bounds.getNorth() + pad;
+      var drawn = 0;
+      var maxTowers = isMobileViewport() ? 220 : 450;
+
+      state.nodes.forEach(function (node) {
+        if (drawn >= maxTowers) return;
+        var c = coordinates(node);
+        if (!c || c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat) return;
+        var role = String(node.role || 'unknown').toLowerCase();
+        if (!matchesRole(role)) return;
+        var elev = groundElevation(c) * ex;
+        var m = MC.fromLngLat(c, elev);
+        var rel = [m.x - origin[0], m.y - origin[1], m.z - origin[2]];
+        var rgb = hexRgb(nodeBeaconColor(role, nodeKey(node)));
+        pushTower(verts, rel, towerR, towerH, rgb, role === 'repeater');
+        drawn++;
+      });
+
+      // 2. Airborne 3D Reach Links (floating parabolic arches above mountains)
+      if (state.reachData && state.reachData.links3d) {
+        var reachW = 14 * scaleFactor * mScale;
+        state.reachData.links3d.forEach(function (lk) {
+          var steps = 16;
+          var pts = [];
+          var zA = (lk.elevA + 15) * ex;
+          var zB = (lk.elevB + 15) * ex;
+          var arcLift = Math.max(180, Math.min(2800, lk.distM * 0.065)) * ex;
+          for (var i = 0; i <= steps; i++) {
+            var t = i / steps;
+            var lng = lk.a[0] + (lk.b[0] - lk.a[0]) * t;
+            var lat = lk.a[1] + (lk.b[1] - lk.a[1]) * t;
+            var alt = zA + (zB - zA) * t + arcLift * Math.sin(Math.PI * t);
+            var pm = MC.fromLngLat([lng, lat], alt);
+            pts.push([pm.x - origin[0], pm.y - origin[1], pm.z - origin[2]]);
+          }
+          var col = lk.bidir ? [0.13, 0.83, 0.93, 0.88] : [0.96, 0.62, 0.04, 0.65];
+          pushAirRibbon(verts, pts, reachW * (lk.bidir ? 1.1 : 0.75), col);
+        });
+      }
+
+      // 3. Airborne 3D Line-of-Sight Laser Beam (straight line mast-to-mast + impact marker!)
+      if (state.losResult) {
+        var lr = state.losResult;
+        var losSteps = 24;
+        var losPts = [];
+        var laZ = (lr.elevA + 12) * ex;
+        var lbZ = (lr.elevB + 12) * ex;
+        for (var j = 0; j <= losSteps; j++) {
+          var lt = j / losSteps;
+          var llng = lr.a.coord[0] + (lr.b.coord[0] - lr.a.coord[0]) * lt;
+          var llat = lr.a.coord[1] + (lr.b.coord[1] - lr.a.coord[1]) * lt;
+          var lalt = laZ + (lbZ - laZ) * lt;
+          var lm = MC.fromLngLat([llng, llat], lalt);
+          losPts.push([lm.x - origin[0], lm.y - origin[1], lm.z - origin[2]]);
+        }
+        var losCol = lr.clear ? [0.13, 0.94, 0.45, 0.95] : [0.98, 0.22, 0.22, 0.95];
+        pushAirRibbon(verts, losPts, 18 * scaleFactor * mScale, losCol);
+
+        // If blocked, draw a glowing red impact diamond right where terrain hits the beam!
+        if (!lr.clear && lr.hitCoord) {
+          var hm = MC.fromLngLat(lr.hitCoord, (lr.hitElev + 20) * ex);
+          pushTower(verts, [hm.x - origin[0], hm.y - origin[1], hm.z - origin[2]], towerR * 1.4, towerH * 1.2, [1.0, 0.15, 0.15], false);
+        }
+      }
+
+      // 4. Playable 3D Paper Plane + glowing vapor trail
+      if (state.flight && state.flight.active) {
+        var fl = state.flight;
+        var fm = MC.fromLngLat([fl.lng, fl.lat], fl.alt * ex);
+        var fRel = [fm.x - origin[0], fm.y - origin[1], fm.z - origin[2]];
+        pushPaperPlane(verts, fRel, mScale, fl.heading, fl.pitch, fl.bank);
+        if (fl.trail.length > 1) {
+          var tPts = fl.trail.map(function (tp) {
+            var tm = MC.fromLngLat([tp[0], tp[1]], tp[2] * ex);
+            return [tm.x - origin[0], tm.y - origin[1], tm.z - origin[2]];
+          });
+          pushAirRibbon(verts, tPts, 14 * mScale, [0.22, 0.74, 0.97, 0.65]);
+        }
+      }
+
+      if (!verts.length) return;
+
+      var matrix = args && args.defaultProjectionData ? args.defaultProjectionData.mainMatrix
+        : (args && args.modelViewProjectionMatrix) || args;
+
+      if (this.vao) gl.bindVertexArray(this.vao);
+      gl.useProgram(this.program);
+      gl.enable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
+      var stride = 28;
+      gl.enableVertexAttribArray(this.aPos);
+      gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, stride, 0);
+      gl.enableVertexAttribArray(this.aCol);
+      gl.vertexAttribPointer(this.aCol, 4, gl.FLOAT, false, stride, 12);
+      gl.uniformMatrix4fv(this.uMat, false, translated(matrix, origin));
+      gl.drawArrays(gl.TRIANGLES, 0, verts.length / 7);
+
+      gl.disableVertexAttribArray(this.aPos);
+      gl.disableVertexAttribArray(this.aCol);
+      if (this.vao) gl.bindVertexArray(null);
+    }
+  };
+
+  // ---- Live packet routes (3D WebGL arcs) --------------------------------
+  var HOP_MS = 520, HOLD_MS = 2400, FADE_MS = 1400, MAX_ROUTES = 56;
+  var PULSE_MS = 1100, TRAIL = 2.4, BASE_ALPHA = 0.22;
+
+  function arcSteps() { return isMobileViewport() ? 16 : 22; }
+  function typeColor(name) {
+    var colors = window.TYPE_COLORS || FALLBACK_COLORS;
+    return colors[name] || FALLBACK_COLORS[name] || '#e5e7eb';
+  }
   function nodeCoord(pubkey, fallback) {
     var node = pubkey && (state.nodes.get(pubkey) || state.nodes.get(String(pubkey).toLowerCase()));
     return coordinates(node) || coordinates(fallback);
   }
-
   function packetType(pkt) {
     var payload = (pkt.decoded && pkt.decoded.payload) || {};
     return (pkt.decoded && pkt.decoded.header && pkt.decoded.header.payloadTypeName) || payload.type || 'UNKNOWN';
@@ -382,24 +742,11 @@
     list.forEach(function (r) { if (gl && r.buffer) gl.deleteBuffer(r.buffer); r.buffer = null; });
   }
 
-  function groundElevation(lngLat) {
-    try {
-      var e = state.map && state.map.queryTerrainElevation(lngLat);
-      return isFinite(e) && e != null ? e : 0;
-    } catch (_) { return 0; }
-  }
-
-  function haversine(a, b) {
-    var R = 6371000, toRad = Math.PI / 180;
-    var dLat = (b[1] - a[1]) * toRad, dLon = (b[0] - a[0]) * toRad;
-    var h = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(a[1] * toRad) * Math.cos(b[1] * toRad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-    return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
-  }
-
   function buildArcGeometry(route) {
     var MC = state.maplibregl.MercatorCoordinate;
     var pts = [], coords = route.coords, steps = arcSteps();
-    var ground = coords.map(function (c) { return groundElevation(c) + 25; });
+    var ex = state.terrainEnabled ? state.prefs.exaggeration : 1.0;
+    var ground = coords.map(function (c) { return (groundElevation(c) + 25) * ex; });
     for (var s = 0; s < coords.length - 1; s++) {
       var a = coords[s], b = coords[s + 1];
       var height = Math.max(350, Math.min(9000, haversine(a, b) * 0.16));
@@ -428,12 +775,6 @@
     route.data = data;
     route.vertexCount = pts.length * 2;
     route.segments = coords.length - 1;
-  }
-
-  function translated(m, o) {
-    var r = Array.prototype.slice.call(m);
-    for (var i = 0; i < 4; i++) r[12 + i] = m[i] * o[0] + m[4 + i] * o[1] + m[8 + i] * o[2] + m[12 + i];
-    return new Float32Array(r);
   }
 
   var ARC_VS = [
@@ -468,14 +809,6 @@
     '  gl_FragColor = vec4(col * alpha, alpha);',
     '}'
   ].join('\n');
-
-  function compile(gl, type, source) {
-    var shader = gl.createShader(type);
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
-    return shader;
-  }
 
   function routeTiming(r, now) {
     var travel = HOP_MS * r.segments, age = now - r.born;
@@ -585,7 +918,6 @@
       return;
     }
     state.lastArcFrame = ts;
-
     var now = performance.now(), finished = [];
     state.routes = state.routes.filter(function (r) {
       var t = routeTiming(r, now);
@@ -598,76 +930,92 @@
       return true;
     });
     if (finished.length) dropRoutes(finished);
-
     var src = state.map.getSource('cs3d-pulses');
     if (src) src.setData(pulseFeatures(now));
     state.map.triggerRepaint();
-
-    if (state.routes.length || state.pulses.length) {
-      state.raf = requestAnimationFrame(tick);
-    } else if (src) {
-      src.setData({ type: 'FeatureCollection', features: [] });
-    }
+    if (state.routes.length || state.pulses.length) state.raf = requestAnimationFrame(tick);
+    else if (src) src.setData({ type: 'FeatureCollection', features: [] });
   }
 
-  // ---- Line of Sight (LOS) between 2 Nodes -------------------------------
+  // ---- Airborne 3D Line of Sight (LOS) + Fresnel SVG ---------------------
   function clearLos() {
     state.losStart = null;
     state.losResult = null;
-    updateLosLayer();
     updateLosBox();
+    if (state.map) state.map.triggerRepaint();
   }
 
   function computeLos(a, b) {
     var samples = 48;
-    var elevA = groundElevation(a.coord) + 10; // ~10 m mast height estimate
-    var elevB = groundElevation(b.coord) + 10;
+    var elevA = groundElevation(a.coord) + 12;
+    var elevB = groundElevation(b.coord) + 12;
     var distM = haversine(a.coord, b.coord);
-    var earthR = 6371000 * (4 / 3); // k=4/3 RF effective earth radius
+    var effR = EARTH_R * (4 / 3);
     var maxObstructM = -9999;
+    var hitCoord = null, hitElev = 0;
+    var profile = [];
 
-    for (var i = 1; i < samples; i++) {
+    for (var i = 0; i <= samples; i++) {
       var t = i / samples;
       var lng = a.coord[0] + (b.coord[0] - a.coord[0]) * t;
       var lat = a.coord[1] + (b.coord[1] - a.coord[1]) * t;
-      var d1 = distM * t;
-      var d2 = distM * (1 - t);
-      var bulge = (d1 * d2) / (2 * earthR);
+      var d1 = distM * t, d2 = distM * (1 - t);
+      var bulge = (d1 * d2) / (2 * effR);
       var rayH = elevA + (elevB - elevA) * t;
-      var terrainH = groundElevation([lng, lat]) + bulge;
-      var diff = terrainH - rayH;
-      if (diff > maxObstructM) maxObstructM = diff;
+      var terrRaw = groundElevation([lng, lat]);
+      var terrH = terrRaw + bulge;
+      var fresnelR = Math.sqrt((FREQ_LAMBDA * d1 * d2) / Math.max(1, distM));
+      profile.push({ t: t, terr: terrH, ray: rayH, fresnel: fresnelR });
+      if (i > 0 && i < samples) {
+        var diff = terrH - rayH;
+        if (diff > maxObstructM) {
+          maxObstructM = diff;
+          hitCoord = [lng, lat];
+          hitElev = terrRaw;
+        }
+      }
     }
 
     state.losResult = {
-      a: a,
-      b: b,
+      a: a, b: b,
       distKm: distM / 1000,
       clear: maxObstructM <= 0,
       maxObstructM: Math.round(maxObstructM),
-      elevA: Math.round(elevA - 10),
-      elevB: Math.round(elevB - 10)
+      elevA: Math.round(elevA - 12),
+      elevB: Math.round(elevB - 12),
+      hitCoord: hitCoord,
+      hitElev: hitElev,
+      profile: profile
     };
     state.losStart = null;
-    updateLosLayer();
     updateLosBox();
+    if (state.map) state.map.triggerRepaint();
   }
 
-  function updateLosLayer() {
-    if (!state.map || !state.map.getSource('cs3d-los')) return;
-    if (!state.losResult) {
-      state.map.getSource('cs3d-los').setData({ type: 'FeatureCollection', features: [] });
-      return;
-    }
-    var r = state.losResult;
-    state.map.getSource('cs3d-los').setData({
-      type: 'FeatureCollection',
-      features: [{
-        type: 'Feature',
-        geometry: { type: 'LineString', coordinates: [r.a.coord, r.b.coord] },
-        properties: { color: r.clear ? '#22c55e' : '#ef4444' }
-      }]
+  function buildLosSvg(profile, clear) {
+    if (!profile || !profile.length) return '';
+    var W = 230, H = 60, padY = 6;
+    var minH = Infinity, maxH = -Infinity;
+    profile.forEach(function (p) {
+      if (p.terr < minH) minH = p.terr;
+      if (p.terr > maxH) maxH = p.terr;
+      if (p.ray + p.fresnel > maxH) maxH = p.ray + p.fresnel;
+      if (p.ray - p.fresnel < minH) minH = p.ray - p.fresnel;
     });
+    var span = Math.max(50, maxH - minH);
+    var mapY = function (v) { return (H - padY) - ((v - minH) / span) * (H - 2 * padY); };
+
+    var terrPts = profile.map(function (p) { return (p.t * W).toFixed(1) + ',' + mapY(p.terr).toFixed(1); });
+    var terrArea = '0,' + H + ' ' + terrPts.join(' ') + ' ' + W + ',' + H;
+    var rayPts = '0,' + mapY(profile[0].ray).toFixed(1) + ' ' + W + ',' + mapY(profile[profile.length - 1].ray).toFixed(1);
+    var frLow = profile.map(function (p) { return (p.t * W).toFixed(1) + ',' + mapY(p.ray - p.fresnel).toFixed(1); }).join(' ');
+    var stroke = clear ? '#22c55e' : '#ef4444';
+
+    return '<svg class="cs3d-los-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none">' +
+      '<polygon points="' + terrArea + '" fill="rgba(139,92,246,0.28)" stroke="#a78bfa" stroke-width="1"/>' +
+      '<polyline points="' + frLow + '" fill="none" stroke="rgba(56,189,248,0.65)" stroke-width="1" stroke-dasharray="3,2"/>' +
+      '<polyline points="' + rayPts + '" fill="none" stroke="' + stroke + '" stroke-width="1.8"/>' +
+    '</svg>';
   }
 
   function updateLosBox() {
@@ -685,37 +1033,32 @@
       var r = state.losResult;
       box.classList.add('visible', r.clear ? 'clear' : 'blocked');
       var status = r.clear
-        ? 'Freie Sicht (Reserve ~' + Math.abs(r.maxObstructM) + ' m)'
-        : 'Gelände im Weg (~' + r.maxObstructM + ' m)';
+        ? 'Freie Sicht (+' + Math.abs(r.maxObstructM) + ' m)'
+        : 'Blockiert (~' + r.maxObstructM + ' m Berg)';
       box.innerHTML =
         '<div class="cs3d-los-head"><span>' + escHtml(r.a.name) + ' ↔ ' + escHtml(r.b.name) + '</span>' +
         '<button type="button" class="cs3d-icon-btn" data-cs3d-los-clear>×</button></div>' +
         '<div><strong>' + r.distKm.toFixed(1) + ' km</strong> · ' + status + '</div>' +
-        '<div style="opacity:.8;font-size:10px;">Höhe: ' + r.elevA + ' m ↔ ' + r.elevB + ' m (inkl. Erdkrümmung)</div>';
+        '<div style="opacity:.8;font-size:10px;">' + r.elevA + ' m ↔ ' + r.elevB + ' m · Blau = 1. Fresnel (869 MHz)</div>' +
+        buildLosSvg(r.profile, r.clear);
     }
     var clr = box.querySelector('[data-cs3d-los-clear]');
     if (clr) clr.addEventListener('click', clearLos);
   }
 
-  // ---- 3D Repeater Reach Links (/api/nodes/<pubkey>/reach) ---------------
+  // ---- Airborne 3D Repeater Reach Links ----------------------------------
   function clearReach() {
     state.reachData = null;
-    updateReachLayers();
+    updateReachLabels();
     updateReachBox();
+    if (state.map) state.map.triggerRepaint();
   }
 
-  function updateReachLayers() {
+  function updateReachLabels() {
     if (!state.map) return;
-    var srcLines = state.map.getSource('cs3d-reach-lines');
-    var srcLabels = state.map.getSource('cs3d-reach-labels');
-    if (srcLines) {
-      srcLines.setData({
-        type: 'FeatureCollection',
-        features: state.reachData ? state.reachData.features : []
-      });
-    }
-    if (srcLabels) {
-      srcLabels.setData({
+    var src = state.map.getSource('cs3d-reach-labels');
+    if (src) {
+      src.setData({
         type: 'FeatureCollection',
         features: state.reachData ? state.reachData.labelFeatures : []
       });
@@ -727,16 +1070,13 @@
     var box = state.dock.querySelector('[data-cs3d-reach-box]');
     if (!box) return;
     box.className = 'cs3d-los-box';
-    if (!state.reachData) {
-      box.innerHTML = '';
-      return;
-    }
+    if (!state.reachData) { box.innerHTML = ''; return; }
     var d = state.reachData;
     box.classList.add('visible', 'clear');
     box.innerHTML =
       '<div class="cs3d-los-head"><span>Reach: ' + escHtml(d.name) + '</span>' +
       '<button type="button" class="cs3d-icon-btn" data-cs3d-reach-clear>×</button></div>' +
-      '<div><strong>' + d.total + ' Links</strong> (' + d.bidir + ' bidir.) · Max ' + d.maxKm.toFixed(1) + ' km</div>' +
+      '<div><strong>' + d.total + ' 3D-Links</strong> (' + d.bidir + ' bidir.) · Max ' + d.maxKm.toFixed(1) + ' km</div>' +
       '<div style="opacity:.82;font-size:10px;">Türkis = bidirektional · Orange = einseitig</div>';
     var clr = box.querySelector('[data-cs3d-reach-clear]');
     if (clr) clr.addEventListener('click', clearReach);
@@ -749,41 +1089,26 @@
       if (!res.ok) return;
       var data = await res.json();
       var links = Array.isArray(data && data.links) ? data.links : [];
-      var features = [];
+      var links3d = [];
       var labelFeatures = [];
       var bidirCount = 0;
       var maxKm = 0;
+      var elevA = groundElevation(originCoord);
 
-      links.slice(0, 45).forEach(function (lk) {
+      links.slice(0, 36).forEach(function (lk) {
         var c = coordinates(lk);
         if (!c) return;
         var bidir = Boolean(lk.bidir);
         if (bidir) bidirCount++;
-        var distKm = isFinite(lk.distance_km) ? Number(lk.distance_km) : (haversine(originCoord, c) / 1000);
+        var distM = haversine(originCoord, c);
+        var distKm = isFinite(lk.distance_km) ? Number(lk.distance_km) : (distM / 1000);
         if (distKm > maxKm) maxKm = distKm;
-        var weight = Math.max(1, Math.min(4.2, 1.4 + Math.log10(Math.max(1, (lk.we_hear || 0) + (lk.they_hear || 0))) * 0.7));
-
-        features.push({
-          type: 'Feature',
-          geometry: { type: 'LineString', coordinates: [originCoord, c] },
-          properties: {
-            bidir: bidir ? 1 : 0,
-            color: bidir ? '#22d3ee' : '#f59e0b',
-            width: bidir ? weight : 1.6,
-            opacity: bidir ? 0.85 : 0.55
-          }
-        });
-
-        if (bidir && labelFeatures.length < 18) {
+        links3d.push({ a: originCoord, b: c, elevA: elevA, elevB: groundElevation(c), distM: distM, bidir: bidir });
+        if (bidir && labelFeatures.length < 16) {
           labelFeatures.push({
             type: 'Feature',
-            geometry: {
-              type: 'Point',
-              coordinates: [(originCoord[0] + c[0]) / 2, (originCoord[1] + c[1]) / 2]
-            },
-            properties: {
-              label: distKm.toFixed(1) + ' km'
-            }
+            geometry: { type: 'Point', coordinates: [(originCoord[0] + c[0]) / 2, (originCoord[1] + c[1]) / 2] },
+            properties: { label: distKm.toFixed(1) + ' km' }
           });
         }
       });
@@ -791,27 +1116,25 @@
       state.reachData = {
         key: pubkey,
         name: name || (data.node && data.node.name) || pubkey.slice(0, 10),
-        total: features.length,
+        total: links3d.length,
         bidir: bidirCount,
         maxKm: maxKm,
-        features: features,
+        links3d: links3d,
         labelFeatures: labelFeatures
       };
-      updateReachLayers();
+      updateReachLabels();
       updateReachBox();
+      if (state.map) state.map.triggerRepaint();
     } catch (err) {
       console.warn('[corescope-3d] reach fetch failed', err);
     }
   }
 
-  // ---- Game-like 360° Camera Orbit ---------------------------------------
+  // ---- 360° Orbit & Carinthia Summit Tour --------------------------------
   function stopOrbit() {
     if (!state.orbitActive && !state.orbitRaf) return;
     state.orbitActive = false;
-    if (state.orbitRaf) {
-      cancelAnimationFrame(state.orbitRaf);
-      state.orbitRaf = null;
-    }
+    if (state.orbitRaf) { cancelAnimationFrame(state.orbitRaf); state.orbitRaf = null; }
     updateOrbitButton();
   }
 
@@ -821,21 +1144,17 @@
     if (!state.orbitLastTs) state.orbitLastTs = ts;
     var dt = Math.min(0.1, (ts - state.orbitLastTs) / 1000);
     state.orbitLastTs = ts;
-    var nextBearing = state.map.getBearing() + ORBIT_DEG_PER_SEC * dt;
-    state.map.setBearing(nextBearing);
+    state.map.setBearing(state.map.getBearing() + ORBIT_DEG_PER_SEC * dt);
     state.orbitRaf = requestAnimationFrame(orbitStep);
   }
 
   function startOrbit() {
     if (!state.map) return;
+    if (state.flight && state.flight.active) stopFlight();
     state.orbitActive = true;
     state.orbitLastTs = 0;
-    if (state.map.getPitch() < 45) {
-      state.map.easeTo({ pitch: 64, duration: 400 });
-    }
-    if (!state.orbitRaf) {
-      state.orbitRaf = requestAnimationFrame(orbitStep);
-    }
+    if (state.map.getPitch() < 45) state.map.easeTo({ pitch: 64, duration: 400 });
+    if (!state.orbitRaf) state.orbitRaf = requestAnimationFrame(orbitStep);
     updateOrbitButton();
   }
 
@@ -847,15 +1166,243 @@
     btn.textContent = state.orbitActive ? 'Orbit: AN' : 'Orbit';
   }
 
-  // ---- Map Layers & Nodes ------------------------------------------------
-  function matchesRole(role) {
-    var f = state.prefs.roleFilter;
-    if (!f || f === 'all') return true;
-    var r = String(role || 'unknown').toLowerCase();
-    if (f === 'other') return r !== 'repeater' && r !== 'companion';
-    return r === f;
+  function stopTour() {
+    if (!state.tourActive) return;
+    state.tourActive = false;
+    if (state.tourTimer) { clearTimeout(state.tourTimer); state.tourTimer = null; }
+    updateTourButton();
   }
 
+  function updateTourButton() {
+    if (!state.dock) return;
+    var btn = state.dock.querySelector('[data-cs3d-tour]');
+    if (!btn) return;
+    btn.classList.toggle('cs3d-btn-primary', state.tourActive);
+    btn.textContent = state.tourActive ? 'Stop Tour' : 'Tour';
+  }
+
+  function nextTourStop() {
+    if (!state.tourActive || !state.tourStops.length || !state.map) return;
+    var node = state.tourStops[state.tourIdx % state.tourStops.length];
+    state.tourIdx++;
+    flyToNode(node, true);
+    state.tourTimer = setTimeout(nextTourStop, 9500);
+  }
+
+  function startTour() {
+    if (!state.map) return;
+    if (state.flight && state.flight.active) stopFlight();
+    var keywords = ['koralpe', 'petzen', 'dobratsch', 'gerlitzen', 'klippitz', 'magdalensberg', 'ulrichsberg', 'pölling'];
+    var picks = [];
+    keywords.forEach(function (kw) {
+      state.nodes.forEach(function (n) {
+        if (picks.indexOf(n) !== -1) return;
+        if (String(n.role || '').toLowerCase() !== 'repeater') return;
+        if (String(n.name || '').toLowerCase().indexOf(kw) !== -1 && coordinates(n)) picks.push(n);
+      });
+    });
+    if (picks.length < 3) {
+      state.nodes.forEach(function (n) {
+        if (picks.length < 6 && String(n.role || '').toLowerCase() === 'repeater' && coordinates(n) && picks.indexOf(n) === -1) {
+          picks.push(n);
+        }
+      });
+    }
+    if (!picks.length) return;
+    state.tourStops = picks;
+    state.tourIdx = 0;
+    state.tourActive = true;
+    updateTourButton();
+    nextTourStop();
+  }
+
+  // ---- Playable 3D Paper-Plane ("Paket-Flug") & WASD Drone ---------------
+  function startFlight() {
+    if (!state.map) return;
+    stopOrbit();
+    stopTour();
+    if (state.popup) { state.popup.remove(); state.popup = null; }
+
+    var c = state.map.getCenter();
+    var gElev = groundElevation([c.lng, c.lat]);
+    state.flight = {
+      active: true,
+      lng: c.lng,
+      lat: c.lat,
+      alt: Math.max(gElev + 450, 1400),
+      heading: state.map.getBearing(),
+      speed: 220, // m/s (~790 km/h arcade speed for fun Carinthia cruising)
+      pitch: 0,
+      bank: 0,
+      trail: [],
+      raf: null,
+      lastTs: 0,
+      hudTick: 0
+    };
+
+    if (state.flightHud) state.flightHud.classList.add('visible');
+    if (state.flightPad) state.flightPad.classList.add('visible');
+    if (isMobileViewport()) {
+      state.prefs.collapsed = true;
+      updateDockUi();
+    }
+    updateFlightButton();
+    state.flight.raf = requestAnimationFrame(flightStep);
+  }
+
+  function stopFlight() {
+    if (!state.flight) return;
+    state.flight.active = false;
+    if (state.flight.raf) cancelAnimationFrame(state.flight.raf);
+    state.flight = null;
+    if (state.flightHud) state.flightHud.classList.remove('visible');
+    if (state.flightPad) state.flightPad.classList.remove('visible');
+    updateFlightButton();
+    if (state.map) state.map.triggerRepaint();
+  }
+
+  function updateFlightButton() {
+    if (!state.dock) return;
+    var btn = state.dock.querySelector('[data-cs3d-fly]');
+    if (!btn) return;
+    var on = Boolean(state.flight && state.flight.active);
+    btn.classList.toggle('cs3d-btn-primary', on);
+    btn.textContent = on ? 'Landen' : 'Papierflieger';
+  }
+
+  function findNearestRepeater(lng, lat) {
+    var bestName = '', bestKm = Infinity;
+    state.nodes.forEach(function (n) {
+      if (String(n.role || '').toLowerCase() !== 'repeater') return;
+      var c = coordinates(n);
+      if (!c) return;
+      var d = haversine([lng, lat], c) / 1000;
+      if (d < bestKm) { bestKm = d; bestName = n.name || nodeKey(n).slice(0, 8); }
+    });
+    return bestName ? (bestName + ' (' + bestKm.toFixed(1) + ' km)') : '--';
+  }
+
+  function flightStep(ts) {
+    var fl = state.flight;
+    if (!fl || !fl.active || !state.map) return;
+    fl.raf = null;
+    if (document.hidden) { fl.lastTs = 0; fl.raf = requestAnimationFrame(flightStep); return; }
+    if (!fl.lastTs) fl.lastTs = ts;
+    var dt = Math.min(0.08, (ts - fl.lastTs) / 1000);
+    fl.lastTs = ts;
+
+    var k = state.keys;
+    var turnInput = (k.d || k.arrowright ? 1 : 0) - (k.a || k.arrowleft ? 1 : 0);
+    var climbInput = (k.r || k.arrowup || k[' '] ? 1 : 0) - (k.f || k.arrowdown || k.shift ? 1 : 0);
+    var throttle = (k.w ? 1 : 0) - (k.s ? 1 : 0);
+
+    fl.speed = Math.max(90, Math.min(520, fl.speed + throttle * 180 * dt));
+    fl.heading = (fl.heading + turnInput * 65 * dt + 360) % 360;
+    // Smooth banking & pitch feel
+    var targetBank = turnInput * 34;
+    fl.bank += (targetBank - fl.bank) * Math.min(1, dt * 8);
+    var targetPitch = climbInput * 22;
+    fl.pitch += (targetPitch - fl.pitch) * Math.min(1, dt * 7);
+
+    var rad = fl.heading * Math.PI / 180;
+    var dist = fl.speed * dt;
+    var dLat = (dist * Math.cos(rad)) / 111320;
+    var dLng = (dist * Math.sin(rad)) / (111320 * Math.max(0.2, Math.cos(fl.lat * Math.PI / 180)));
+    fl.lat += dLat;
+    fl.lng += dLng;
+
+    var gElev = groundElevation([fl.lng, fl.lat]);
+    fl.alt = Math.max(gElev + 85, Math.min(5500, fl.alt + climbInput * 240 * dt));
+
+    fl.trail.push([fl.lng, fl.lat, fl.alt]);
+    if (fl.trail.length > 28) fl.trail.shift();
+
+    // Third-person chase camera slightly behind the paper plane
+    var camBack = 0.0085;
+    var camLat = fl.lat - Math.cos(rad) * camBack;
+    var camLng = fl.lng - Math.sin(rad) * (camBack / Math.max(0.2, Math.cos(fl.lat * Math.PI / 180)));
+    state.map.jumpTo({
+      center: [camLng, camLat],
+      bearing: fl.heading,
+      pitch: 72,
+      zoom: 13.0
+    });
+    state.map.triggerRepaint();
+
+    fl.hudTick++;
+    if (state.flightHud && fl.hudTick % 6 === 0) {
+      var agl = Math.max(0, Math.round(fl.alt - gElev));
+      var kmh = Math.round(fl.speed * 3.6);
+      state.flightHud.innerHTML =
+        '<span>✈ ' + Math.round(fl.alt) + ' m</span>' +
+        '<span class="cs3d-hud-sep">|</span>' +
+        '<span>AGL ' + agl + ' m</span>' +
+        '<span class="cs3d-hud-sep">|</span>' +
+        '<span>' + kmh + ' km/h</span>' +
+        '<span class="cs3d-hud-sep">|</span>' +
+        '<span>' + escHtml(findNearestRepeater(fl.lng, fl.lat)) + '</span>';
+    }
+
+    fl.raf = requestAnimationFrame(flightStep);
+  }
+
+  // Normal WASD Drone Camera loop (when not in Paper-Plane mode)
+  function wasdStep(ts) {
+    state.wasdRaf = null;
+    if (!state.active || !state.map || (state.flight && state.flight.active)) return;
+    var k = state.keys;
+    var any = k.w || k.a || k.s || k.d || k.q || k.e || k.r || k.f;
+    if (!any) { state.wasdLastTs = 0; return; }
+    if (!state.wasdLastTs) state.wasdLastTs = ts;
+    var dt = Math.min(0.08, (ts - state.wasdLastTs) / 1000);
+    state.wasdLastTs = ts;
+
+    var bearing = state.map.getBearing();
+    var rad = bearing * Math.PI / 180;
+    var step = 0.015 * Math.pow(2, 10 - state.map.getZoom()) * dt * 12;
+    var fwd = (k.w ? 1 : 0) - (k.s ? 1 : 0);
+    var strafe = (k.d ? 1 : 0) - (k.a ? 1 : 0);
+    var rot = (k.e ? 1 : 0) - (k.q ? 1 : 0);
+    var tilt = (k.r ? 1 : 0) - (k.f ? 1 : 0);
+
+    var c = state.map.getCenter();
+    var dLat = (fwd * Math.cos(rad) - strafe * Math.sin(rad)) * step;
+    var dLng = (fwd * Math.sin(rad) + strafe * Math.cos(rad)) * step / Math.max(0.2, Math.cos(c.lat * Math.PI / 180));
+    state.map.jumpTo({
+      center: [c.lng + dLng, c.lat + dLat],
+      bearing: bearing + rot * 60 * dt,
+      pitch: Math.max(0, Math.min(85, state.map.getPitch() + tilt * 35 * dt))
+    });
+    state.wasdRaf = requestAnimationFrame(wasdStep);
+  }
+
+  function onKeyDown(e) {
+    if (!state.active) return;
+    var tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    var key = String(e.key || '').toLowerCase();
+    if (key === 'escape') {
+      if (state.flight && state.flight.active) stopFlight();
+      else { stopTour(); stopOrbit(); }
+      return;
+    }
+    if (['w', 'a', 's', 'd', 'q', 'e', 'r', 'f', ' ', 'shift', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].indexOf(key) !== -1) {
+      state.keys[key] = true;
+      if (!state.flight || !state.flight.active) {
+        stopOrbit();
+        stopTour();
+        if (!state.wasdRaf) state.wasdRaf = requestAnimationFrame(wasdStep);
+      }
+      if (key === ' ' || key.indexOf('arrow') === 0) e.preventDefault();
+    }
+  }
+
+  function onKeyUp(e) {
+    var key = String(e.key || '').toLowerCase();
+    if (state.keys[key]) delete state.keys[key];
+  }
+
+  // ---- Nodes, Health & Lighting ------------------------------------------
   function featureCollection() {
     var features = [];
     state.nodes.forEach(function (node) {
@@ -863,13 +1410,15 @@
       if (!coord) return;
       var role = String(node.role || 'unknown').toLowerCase();
       if (!matchesRole(role)) return;
+      var key = nodeKey(node);
       features.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: coord },
         properties: {
-          key: nodeKey(node),
-          name: String(node.name || nodeKey(node).slice(0, 10)),
-          role: role
+          key: key,
+          name: String(node.name || key.slice(0, 10)),
+          role: role,
+          color: nodeBeaconColor(role, key)
         }
       });
     });
@@ -879,6 +1428,20 @@
   function updateSource() {
     if (!state.map || !state.map.getSource('cs3d-nodes')) return;
     state.map.getSource('cs3d-nodes').setData(featureCollection());
+    state.map.triggerRepaint();
+  }
+
+  async function refreshHealth() {
+    try {
+      var res = await fetch('/api/health/repeaters', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      var body = await res.json();
+      var list = Array.isArray(body) ? body : (body.repeaters || []);
+      list.forEach(function (row) {
+        if (row && row.pubkey) state.health.set(String(row.pubkey).toLowerCase(), row);
+      });
+      updateSource();
+    } catch (_) {}
   }
 
   async function refreshNodes() {
@@ -914,7 +1477,7 @@
     state.wsHandler = function (message) {
       if (!message || message.type !== 'packet') return;
       if (state.page === 'live' && state.map) {
-        try { addRoute(message.data); } catch (error) { console.warn('[corescope-3d] route render failed', error); }
+        try { addRoute(message.data); } catch (_) {}
       }
       var adverts = [];
       extractAdverts(message.data, adverts);
@@ -939,10 +1502,31 @@
     state.wsHandler = null;
   }
 
+  function applyMood() {
+    if (!state.map) return;
+    var m = MOODS[state.prefs.mood] || MOODS.neon;
+    if (typeof state.map.setSky === 'function') {
+      try {
+        state.map.setSky({
+          'sky-color': m.sky,
+          'sky-horizon-blend': m.skyBlend,
+          'horizon-color': m.horizon,
+          'horizon-fog-blend': m.fogBlend,
+          'fog-color': m.fog,
+          'fog-ground-blend': m.groundBlend
+        });
+      } catch (_) {}
+    }
+    if (state.map.getLayer('cs3d-hillshade')) {
+      try { state.map.setPaintProperty('cs3d-hillshade', 'hillshade-exaggeration', m.hillshade); } catch (_) {}
+    }
+  }
+
   function applyExaggeration() {
     if (!state.map || !state.terrainEnabled) return;
     try {
       state.map.setTerrain({ source: 'cs3d-terrain', exaggeration: state.prefs.exaggeration });
+      state.map.triggerRepaint();
     } catch (_) {}
   }
 
@@ -951,49 +1535,49 @@
     state.map.setLayoutProperty('cs3d-node-labels', 'visibility', state.prefs.labelsEnabled ? 'visible' : 'none');
   }
 
-  function flyToNode(node) {
+  function flyToNode(node, fromTour) {
     var coord = coordinates(node);
     if (!coord || !state.map) return;
+    if (!fromTour) stopTour();
     stopOrbit();
+    if (state.flight && state.flight.active) stopFlight();
     var key = nodeKey(node);
     var role = String(node.role || '').toLowerCase();
     if (role === 'repeater' && key) {
       loadRepeaterReach(key, node.name || key.slice(0, 10), coord);
     }
     state.map.once('moveend', function () {
-      if (state.active && state.map) startOrbit();
+      if (state.active && state.map && !(state.flight && state.flight.active)) startOrbit();
     });
     state.map.flyTo({
       center: coord,
       zoom: Math.max(state.map.getZoom(), 12.2),
       pitch: 65,
-      duration: 1100
+      duration: 1200
     });
   }
 
   function bindNodeInteractions() {
     if (!state.map) return;
-    state.map.on('mouseenter', 'cs3d-node-circles', function () {
+    state.map.on('mouseenter', 'cs3d-node-hitbox', function () {
       state.map.getCanvas().style.cursor = 'pointer';
     });
-    state.map.on('mouseleave', 'cs3d-node-circles', function () {
+    state.map.on('mouseleave', 'cs3d-node-hitbox', function () {
       state.map.getCanvas().style.cursor = '';
     });
-    state.map.on('click', 'cs3d-node-circles', function (e) {
+    state.map.on('click', 'cs3d-node-hitbox', function (e) {
       var feat = e.features && e.features[0];
       if (!feat || !feat.properties) return;
       var props = feat.properties;
       var coord = feat.geometry && feat.geometry.coordinates;
       if (!coord) return;
 
-      // If LOS measurement is waiting for 2nd node, compute immediately!
       if (state.losStart && state.losStart.key !== props.key) {
         computeLos(state.losStart, { key: props.key, name: props.name, coord: coord });
         if (state.popup) state.popup.remove();
         return;
       }
 
-      // Automatically show 3D Reach links when selecting a repeater
       if (props.role === 'repeater' && props.key) {
         loadRepeaterReach(props.key, props.name, coord);
       }
@@ -1001,6 +1585,17 @@
       var elev = Math.round(groundElevation(coord));
       var roleColor = ROLE_COLORS[props.role] || '#8b5cf6';
       var shortKey = String(props.key || '').slice(0, 12);
+      var h = getHealthFor(props.key);
+      var healthHtml = '';
+      if (h) {
+        var parts = [];
+        if (h.batt_mv) parts.push(h.batt_mv + ' mV' + (h.batt_pct != null ? (' (' + Math.round(h.batt_pct) + '%)') : ''));
+        if (h.temp_c != null) parts.push(Number(h.temp_c).toFixed(1) + ' °C');
+        if (h.noise_floor != null) parts.push('NF ' + h.noise_floor + ' dBm');
+        if (parts.length) {
+          healthHtml = '<div class="cs3d-pop-health">⚡ ' + escHtml(parts.join(' · ')) + '</div>';
+        }
+      }
       var healthBtn = props.role === 'repeater'
         ? '<a class="cs3d-pop-link" href="#/health/' + encodeURIComponent(props.key) + '">Health →</a>'
         : '';
@@ -1014,6 +1609,7 @@
           Number(coord[1]).toFixed(4) + ', ' + Number(coord[0]).toFixed(4) +
           (elev > 0 ? (' · ~' + elev + ' m') : '') +
         '</div>' +
+        healthHtml +
         '<div class="cs3d-pop-links">' +
           '<a class="cs3d-pop-link" href="#/nodes/' + encodeURIComponent(props.key) + '">Details →</a>' +
           healthBtn +
@@ -1023,23 +1619,19 @@
 
       wrap.querySelector('[data-cs3d-orbit-node]').addEventListener('click', function () {
         if (state.popup) state.popup.remove();
-        flyToNode({ public_key: props.key, name: props.name, role: props.role, lat: coord[1], lon: coord[0] });
+        flyToNode({ public_key: props.key, name: props.name, role: props.role, lat: coord[1], lon: coord[0] }, false);
       });
 
       wrap.querySelector('[data-cs3d-start-los]').addEventListener('click', function () {
         state.losResult = null;
         state.losStart = { key: props.key, name: props.name, coord: coord };
-        if (state.prefs.collapsed) {
-          state.prefs.collapsed = false;
-          updateDockUi();
-        }
-        updateLosLayer();
+        if (state.prefs.collapsed) { state.prefs.collapsed = false; updateDockUi(); }
         updateLosBox();
         if (state.popup) state.popup.remove();
       });
 
       if (state.popup) state.popup.remove();
-      state.popup = new state.maplibregl.Popup({ closeButton: true, maxWidth: '270px', offset: 10 })
+      state.popup = new state.maplibregl.Popup({ closeButton: true, maxWidth: '280px', offset: 12 })
         .setLngLat(coord)
         .setDOMContent(wrap)
         .addTo(state.map);
@@ -1073,7 +1665,7 @@
         type: 'circle',
         source: 'cs3d-pulses',
         paint: {
-          'circle-radius': 7,
+          'circle-radius': 6,
           'circle-color': '#ffffff',
           'circle-opacity': ['get', 'core'],
           'circle-blur': 0.8
@@ -1082,16 +1674,9 @@
     }
   }
 
-  function addArcLayer() {
-    if (state.map.getLayer('cs3d-arcs')) return;
-    try { state.map.addLayer(arcLayer); }
-    catch (error) { console.warn('[corescope-3d] 3D arc layer unavailable', error); }
-  }
-
   function makeLayers() {
     state.terrainEnabled = Boolean(state.map.getTerrain && state.map.getTerrain());
 
-    // Add DEM source FIRST so terrain tiles load before/with basemap tiles
     if (!state.map.getSource('cs3d-terrain')) {
       state.map.addSource('cs3d-terrain', {
         type: 'raster-dem',
@@ -1107,7 +1692,7 @@
         id: 'cs3d-hillshade',
         type: 'hillshade',
         source: 'cs3d-terrain',
-        paint: { 'hillshade-exaggeration': state.prefs.basemap === 'dark' ? 0.48 : 0.25 }
+        paint: { 'hillshade-exaggeration': 0.35 }
       });
     }
 
@@ -1130,48 +1715,9 @@
       }
     }
 
-    if (typeof state.map.setSky === 'function') {
-      try {
-        state.map.setSky({
-          'sky-color': '#120c2b',
-          'sky-horizon-blend': 0.45,
-          'horizon-color': '#2b1e5a',
-          'horizon-fog-blend': 0.5,
-          'fog-color': '#181136',
-          'fog-ground-blend': 0.35
-        });
-      } catch (_) {}
-    }
+    applyMood();
+    makeRouteLayers();
 
-    // 3D Repeater Reach Links (under nodes, above terrain)
-    if (!state.map.getSource('cs3d-reach-lines')) {
-      state.map.addSource('cs3d-reach-lines', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-    }
-    if (!state.map.getLayer('cs3d-reach-glow')) {
-      state.map.addLayer({
-        id: 'cs3d-reach-glow',
-        type: 'line',
-        source: 'cs3d-reach-lines',
-        paint: {
-          'line-color': ['get', 'color'],
-          'line-width': ['*', ['get', 'width'], 3.0],
-          'line-opacity': ['*', ['get', 'opacity'], 0.22],
-          'line-blur': 4
-        }
-      });
-    }
-    if (!state.map.getLayer('cs3d-reach-core')) {
-      state.map.addLayer({
-        id: 'cs3d-reach-core',
-        type: 'line',
-        source: 'cs3d-reach-lines',
-        paint: {
-          'line-color': ['get', 'color'],
-          'line-width': ['get', 'width'],
-          'line-opacity': ['get', 'opacity']
-        }
-      });
-    }
     if (!state.map.getSource('cs3d-reach-labels')) {
       state.map.addSource('cs3d-reach-labels', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
     }
@@ -1180,51 +1726,27 @@
         id: 'cs3d-reach-dist',
         type: 'symbol',
         source: 'cs3d-reach-labels',
-        layout: {
-          'text-field': ['get', 'label'],
-          'text-size': 10,
-          'text-allow-overlap': false
-        },
-        paint: {
-          'text-color': '#a5f3fc',
-          'text-halo-color': '#0f0a24',
-          'text-halo-width': 1.5
-        }
+        layout: { 'text-field': ['get', 'label'], 'text-size': 10, 'text-allow-overlap': false },
+        paint: { 'text-color': '#a5f3fc', 'text-halo-color': '#0f0a24', 'text-halo-width': 1.5 }
       });
     }
-
-    if (!state.map.getSource('cs3d-los')) {
-      state.map.addSource('cs3d-los', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-    }
-    if (!state.map.getLayer('cs3d-los-line')) {
-      state.map.addLayer({
-        id: 'cs3d-los-line',
-        type: 'line',
-        source: 'cs3d-los',
-        paint: {
-          'line-color': ['get', 'color'],
-          'line-width': 3.5,
-          'line-opacity': 0.92,
-          'line-dasharray': [2, 1.2]
-        }
-      });
-    }
-
-    makeRouteLayers();
 
     if (!state.map.getSource('cs3d-nodes')) {
       state.map.addSource('cs3d-nodes', { type: 'geojson', data: featureCollection() });
     }
-    if (!state.map.getLayer('cs3d-node-circles')) {
+    // Nearly-invisible hitbox circles so clicking 3D towers works effortlessly on desktop & touch
+    if (!state.map.getLayer('cs3d-node-hitbox')) {
       state.map.addLayer({
-        id: 'cs3d-node-circles',
+        id: 'cs3d-node-hitbox',
         type: 'circle',
         source: 'cs3d-nodes',
         paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 6, 4.5, 11, 6.8, 14, 8.5],
-          'circle-color': ['match', ['get', 'role'], 'repeater', '#dc2626', 'companion', '#2563eb', 'room', '#16a34a', 'sensor', '#d97706', '#8b5cf6'],
-          'circle-stroke-color': '#ffffff',
-          'circle-stroke-width': 1.5
+          'circle-radius': isMobileViewport() ? 13 : 9,
+          'circle-color': ['get', 'color'],
+          'circle-opacity': 0.08,
+          'circle-stroke-color': ['get', 'color'],
+          'circle-stroke-width': 1,
+          'circle-stroke-opacity': 0.28
         }
       });
     }
@@ -1237,21 +1759,22 @@
         layout: {
           'visibility': state.prefs.labelsEnabled ? 'visible' : 'none',
           'text-field': ['get', 'name'],
-          'text-size': 12,
-          'text-offset': [0, 1.1],
+          'text-size': 11,
+          'text-offset': [0, 1.2],
           'text-anchor': 'top',
           'text-allow-overlap': false
         },
-        paint: {
-          'text-color': '#ffffff',
-          'text-halo-color': '#0f0a24',
-          'text-halo-width': 1.6
-        }
+        paint: { 'text-color': '#ffffff', 'text-halo-color': '#0f0a24', 'text-halo-width': 1.6 }
       });
     }
-    addArcLayer();
-    updateReachLayers();
-    updateLosLayer();
+
+    if (!state.map.getLayer('cs3d-world')) {
+      try { state.map.addLayer(worldLayer); } catch (e) { console.warn('[corescope-3d] world layer unavailable', e); }
+    }
+    if (!state.map.getLayer('cs3d-arcs')) {
+      try { state.map.addLayer(arcLayer); } catch (e) { console.warn('[corescope-3d] arc layer unavailable', e); }
+    }
+    updateReachLabels();
   }
 
   function switchBasemap(key) {
@@ -1274,11 +1797,43 @@
     state.dock.querySelectorAll('[data-cs3d-bm]').forEach(function (btn) {
       btn.classList.toggle('active', btn.getAttribute('data-cs3d-bm') === state.prefs.basemap);
     });
+    state.dock.querySelectorAll('[data-cs3d-mood]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-cs3d-mood') === state.prefs.mood);
+    });
     state.dock.querySelectorAll('[data-cs3d-role]').forEach(function (btn) {
       btn.classList.toggle('active', btn.getAttribute('data-cs3d-role') === state.prefs.roleFilter);
     });
     var exVal = state.dock.querySelector('[data-cs3d-ex-val]');
     if (exVal) exVal.textContent = state.prefs.exaggeration.toFixed(2) + '×';
+  }
+
+  function buildFlightUi(parent) {
+    var hud = document.createElement('div');
+    hud.className = 'cs3d-flight-hud';
+    hud.textContent = '✈ Papierflieger bereit…';
+    parent.appendChild(hud);
+    state.flightHud = hud;
+
+    var pad = document.createElement('div');
+    pad.className = 'cs3d-flight-pad' + (state.page === 'live' ? ' cs3d-pad-live' : '');
+    pad.innerHTML =
+      '<button type="button" data-k="r" title="Steigen">▲</button>' +
+      '<button type="button" data-k="w" title="Gas">⚡</button>' +
+      '<button type="button" data-k="f" title="Sinken">▼</button>' +
+      '<button type="button" data-k="a" title="Links">◀</button>' +
+      '<button type="button" data-k="s" title="Bremsen">–</button>' +
+      '<button type="button" data-k="d" title="Rechts">▶</button>';
+    pad.querySelectorAll('button').forEach(function (b) {
+      var key = b.getAttribute('data-k');
+      var down = function (ev) { ev.preventDefault(); state.keys[key] = true; b.classList.add('pressed'); };
+      var up = function (ev) { ev.preventDefault(); delete state.keys[key]; b.classList.remove('pressed'); };
+      b.addEventListener('pointerdown', down);
+      b.addEventListener('pointerup', up);
+      b.addEventListener('pointerleave', up);
+      b.addEventListener('pointercancel', up);
+    });
+    parent.appendChild(pad);
+    state.flightPad = pad;
   }
 
   function buildDock(parent) {
@@ -1298,17 +1853,30 @@
       '</div>' +
       '<div class="cs3d-dock-body">' +
         '<div class="cs3d-row cs3d-search-wrap">' +
-          '<input type="search" class="cs3d-search" data-cs3d-search placeholder="Node suchen & hinfliegen…">' +
+          '<input type="search" class="cs3d-search" data-cs3d-search placeholder="Node suchen & umfliegen…">' +
           '<div class="cs3d-search-list" data-cs3d-search-list></div>' +
         '</div>' +
         '<div class="cs3d-los-box" data-cs3d-reach-box></div>' +
         '<div class="cs3d-los-box" data-cs3d-los-box></div>' +
+        '<div class="cs3d-actions">' +
+          '<button type="button" class="cs3d-btn cs3d-btn-accent" data-cs3d-fly>Papierflieger</button>' +
+          '<button type="button" class="cs3d-btn" data-cs3d-tour>Tour</button>' +
+          '<button type="button" class="cs3d-btn" data-cs3d-orbit>Orbit</button>' +
+        '</div>' +
         '<div class="cs3d-row">' +
           '<div class="cs3d-label"><span>Karte</span></div>' +
           '<div class="cs3d-seg">' +
             '<button type="button" data-cs3d-bm="dark">Dark</button>' +
             '<button type="button" data-cs3d-bm="topo">Topo</button>' +
             '<button type="button" data-cs3d-bm="satellite">Satellit</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="cs3d-row">' +
+          '<div class="cs3d-label"><span>Lichtstimmung</span></div>' +
+          '<div class="cs3d-seg">' +
+            '<button type="button" data-cs3d-mood="day">Tag</button>' +
+            '<button type="button" data-cs3d-mood="sunset">Sunset</button>' +
+            '<button type="button" data-cs3d-mood="neon">Neon</button>' +
           '</div>' +
         '</div>' +
         '<div class="cs3d-row">' +
@@ -1335,10 +1903,10 @@
         '<label class="cs3d-toggle-row"><span>Node-Namen anzeigen</span><input type="checkbox" data-cs3d-labels ' + (state.prefs.labelsEnabled ? 'checked' : '') + '></label>' +
         liveToggleHtml +
         '<div class="cs3d-actions">' +
-          '<button type="button" class="cs3d-btn" data-cs3d-orbit>Orbit</button>' +
           '<button type="button" class="cs3d-btn" data-cs3d-reset>Nord</button>' +
-          '<button type="button" class="cs3d-btn cs3d-btn-primary" data-cs3d-exit>2D</button>' +
+          '<button type="button" class="cs3d-btn cs3d-btn-primary" data-cs3d-exit>Zurück zu 2D</button>' +
         '</div>' +
+        '<div class="cs3d-hint">PC: WASD fliegen · Q/E drehen · R/F Höhe/Tilt</div>' +
       '</div>';
 
     dock.querySelector('[data-cs3d-collapse]').addEventListener('click', function () {
@@ -1346,17 +1914,18 @@
       savePrefs();
       updateDockUi();
     });
-
-    dock.querySelectorAll('[data-cs3d-exit]').forEach(function (btn) {
-      btn.addEventListener('click', deactivate);
-    });
-
+    dock.querySelectorAll('[data-cs3d-exit]').forEach(function (btn) { btn.addEventListener('click', deactivate); });
     dock.querySelectorAll('[data-cs3d-bm]').forEach(function (btn) {
+      btn.addEventListener('click', function () { switchBasemap(btn.getAttribute('data-cs3d-bm')); });
+    });
+    dock.querySelectorAll('[data-cs3d-mood]').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        switchBasemap(btn.getAttribute('data-cs3d-bm'));
+        state.prefs.mood = btn.getAttribute('data-cs3d-mood') || 'neon';
+        savePrefs();
+        updateDockUi();
+        applyMood();
       });
     });
-
     dock.querySelectorAll('[data-cs3d-role]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         state.prefs.roleFilter = btn.getAttribute('data-cs3d-role') || 'all';
@@ -1365,29 +1934,23 @@
         updateSource();
       });
     });
-
     dock.querySelectorAll('[data-cs3d-pitch]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var p = Number(btn.getAttribute('data-cs3d-pitch'));
-        if (state.map && isFinite(p)) {
-          state.map.easeTo({ pitch: p, duration: 450 });
-        }
+        if (state.map && isFinite(p)) state.map.easeTo({ pitch: p, duration: 450 });
       });
     });
-
     dock.querySelector('[data-cs3d-ex]').addEventListener('input', function (e) {
-      state.prefs.exaggeration = Number(e.target.value) || 1.35;
+      state.prefs.exaggeration = Number(e.target.value) || 1.0;
       savePrefs();
       updateDockUi();
       applyExaggeration();
     });
-
     dock.querySelector('[data-cs3d-labels]').addEventListener('change', function (e) {
       state.prefs.labelsEnabled = Boolean(e.target.checked);
       savePrefs();
       applyLabelsVisibility();
     });
-
     var arcsChk = dock.querySelector('[data-cs3d-arcs]');
     if (arcsChk) {
       arcsChk.addEventListener('change', function (e) {
@@ -1404,44 +1967,38 @@
         }
       });
     }
-
+    dock.querySelector('[data-cs3d-fly]').addEventListener('click', function () {
+      if (state.flight && state.flight.active) stopFlight();
+      else startFlight();
+    });
+    dock.querySelector('[data-cs3d-tour]').addEventListener('click', function () {
+      if (state.tourActive) stopTour();
+      else startTour();
+    });
     dock.querySelector('[data-cs3d-orbit]').addEventListener('click', function () {
       if (state.orbitActive) stopOrbit();
       else startOrbit();
     });
-
     dock.querySelector('[data-cs3d-reset]').addEventListener('click', function () {
       stopOrbit();
-      if (state.map) {
-        state.map.easeTo({ pitch: 58, bearing: 0, duration: 500 });
-      }
+      stopTour();
+      if (state.map) state.map.easeTo({ pitch: 58, bearing: 0, duration: 500 });
     });
 
-    // Node Fly-To Search
     var searchInput = dock.querySelector('[data-cs3d-search]');
     var searchList = dock.querySelector('[data-cs3d-search-list]');
     searchInput.addEventListener('input', function () {
       var q = searchInput.value.trim().toLowerCase();
-      if (q.length < 2) {
-        searchList.classList.remove('open');
-        searchList.innerHTML = '';
-        return;
-      }
+      if (q.length < 2) { searchList.classList.remove('open'); searchList.innerHTML = ''; return; }
       var hits = [];
       state.nodes.forEach(function (n) {
         var name = String(n.name || '');
         var key = nodeKey(n);
-        if (name.toLowerCase().indexOf(q) !== -1 || key.toLowerCase().indexOf(q) !== -1) {
-          hits.push(n);
-        }
+        if (name.toLowerCase().indexOf(q) !== -1 || key.toLowerCase().indexOf(q) !== -1) hits.push(n);
       });
       hits.sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || '')); });
       hits = hits.slice(0, 8);
-      if (!hits.length) {
-        searchList.classList.remove('open');
-        searchList.innerHTML = '';
-        return;
-      }
+      if (!hits.length) { searchList.classList.remove('open'); searchList.innerHTML = ''; return; }
       searchList.innerHTML = '';
       hits.forEach(function (n) {
         var item = document.createElement('button');
@@ -1449,13 +2006,10 @@
         item.className = 'cs3d-search-item';
         item.innerHTML = '<span>' + escHtml(n.name || nodeKey(n).slice(0, 10)) + '</span><span class="cs3d-search-role">' + escHtml(n.role || '') + '</span>';
         item.addEventListener('click', function () {
-          flyToNode(n);
+          flyToNode(n, false);
           searchList.classList.remove('open');
           searchInput.value = n.name || '';
-          if (isMobileViewport()) {
-            state.prefs.collapsed = true;
-            updateDockUi();
-          }
+          if (isMobileViewport()) { state.prefs.collapsed = true; updateDockUi(); }
         });
         searchList.appendChild(item);
       });
@@ -1466,6 +2020,8 @@
     state.dock = dock;
     updateDockUi();
     updateOrbitButton();
+    updateTourButton();
+    updateFlightButton();
     updateReachBox();
     updateLosBox();
   }
@@ -1499,10 +2055,14 @@
       state.resizeObserver.observe(host);
     }
 
+    buildFlightUi(overlay.parentElement);
     buildDock(overlay.parentElement);
     ensurePicker();
     var option = pickerFor(host) && pickerFor(host).querySelector('.cs3d-option');
     if (option) option.setAttribute('aria-pressed', 'true');
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
 
     try {
       var maplibregl = await window.MC_loadMapLibre();
@@ -1531,23 +2091,21 @@
       });
 
       state.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
-      // Stop auto-orbit immediately on any user camera interaction
       ['dragstart', 'mousedown', 'touchstart', 'wheel'].forEach(function (ev) {
-        state.map.on(ev, stopOrbit);
+        state.map.on(ev, function () { stopOrbit(); stopTour(); });
       });
-      state.map.once('style.load', function () {
-        makeLayers();
-      });
+      state.map.once('style.load', function () { makeLayers(); });
       state.map.on('load', function () {
         fitOverlay();
         makeLayers();
         bindNodeInteractions();
         refreshNodes();
+        refreshHealth();
       });
       state.map.on('moveend', persistView);
       state.map.on('error', function (event) { console.warn('[corescope-3d] MapLibre error', event && event.error); });
       connectLiveFeed();
-      state.refresh = setInterval(refreshNodes, REFRESH_MS);
+      state.refresh = setInterval(function () { refreshNodes(); refreshHealth(); }, REFRESH_MS);
     } catch (error) {
       console.error('[corescope-3d] could not start 3D map', error);
       deactivate();
@@ -1557,10 +2115,16 @@
   function deactivate() {
     if (!state.active) return;
     persistView();
+    window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('keyup', onKeyUp);
+    state.keys = {};
+    if (state.wasdRaf) { cancelAnimationFrame(state.wasdRaf); state.wasdRaf = null; }
+    stopFlight();
+    stopTour();
+    stopOrbit();
     if (state.refresh) clearInterval(state.refresh);
     if (state.resizeObserver) { state.resizeObserver.disconnect(); state.resizeObserver = null; }
     if (state.raf) { cancelAnimationFrame(state.raf); state.raf = null; }
-    stopOrbit();
     if (state.popup) { state.popup.remove(); state.popup = null; }
     dropRoutes(state.routes);
     state.routes = [];
@@ -1572,6 +2136,8 @@
     if (state.map) { try { state.map.remove(); } catch (_) {} }
     if (state.overlay) state.overlay.remove();
     if (state.dock) state.dock.remove();
+    if (state.flightHud) state.flightHud.remove();
+    if (state.flightPad) state.flightPad.remove();
     if (state.host) {
       state.host.classList.remove('cs3d-active');
       var option = pickerFor(state.host) && pickerFor(state.host).querySelector('.cs3d-option');
@@ -1579,33 +2145,24 @@
     }
     state.active = false;
     state.terrainEnabled = false;
-    state.page = state.host = state.overlay = state.dock = state.map = state.refresh = null;
+    state.page = state.host = state.overlay = state.dock = state.flightHud = state.flightPad = state.map = state.refresh = null;
     ensurePicker();
   }
 
   function observe() {
     var page = currentPage();
-    if (page) {
-      ensurePicker();
-    }
-    if (state.active && (!page || page !== state.page || !document.contains(state.host))) {
-      deactivate();
-    }
+    if (page) ensurePicker();
+    if (state.active && (!page || page !== state.page || !document.contains(state.host))) deactivate();
   }
 
   function scheduleObserve() {
     if (!currentPage() && !state.active) return;
     if (state.observeTimer) return;
-    state.observeTimer = setTimeout(function () {
-      state.observeTimer = null;
-      observe();
-    }, 200);
+    state.observeTimer = setTimeout(function () { state.observeTimer = null; observe(); }, 200);
   }
 
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && state.active && (state.routes.length || state.pulses.length)) {
-      startAnimation();
-    }
+    if (!document.hidden && state.active && (state.routes.length || state.pulses.length)) startAnimation();
   });
 
   window.addEventListener('hashchange', function () { setTimeout(observe, 50); });
