@@ -4,14 +4,28 @@
  * Higher specificity + !important keeps the overlay pinned over the Leaflet host
  * even after maplibre-gl.css is loaded lazily.
  */
+/* True 100% Fullscreen 3D Stage (hides all CoreScope navbar/VCR/overlays) */
+body.cs3d-fullscreen {
+  overflow: hidden !important;
+}
+
+.cs3d-stage {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  z-index: 99999 !important;
+  background: #0b071c;
+  overflow: hidden;
+}
+
 .corescope-3d-map,
 .corescope-3d-map.maplibregl-map {
   position: absolute !important;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  z-index: 800;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  z-index: 1;
   background: #0f0a24;
   touch-action: none;
   opacity: 0;
@@ -114,6 +128,37 @@
   border-color: rgba(167, 139, 250, 0.6);
 }
 
+/* Standalone 3D Top-Right Exit Button */
+.cs3d-exit-pill {
+  position: absolute;
+  z-index: 1002;
+  right: 14px;
+  top: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.55);
+  background: rgba(124, 58, 237, 0.88);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: #fff;
+  font: 700 12px/1 system-ui, -apple-system, sans-serif;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+
+.cs3d-exit-pill:hover {
+  background: #6d28d9;
+  border-color: #ddd6fe;
+}
+
+.cs3d-exit-pill:active {
+  transform: scale(0.97);
+}
+
 /* Standalone 3D Top-Left Status Badge */
 .cs3d-topbar {
   position: absolute;
@@ -133,10 +178,6 @@
   font: 600 12px/1.2 system-ui, -apple-system, sans-serif;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
   pointer-events: none;
-}
-
-.cs3d-topbar.cs3d-topbar-live {
-  top: 56px;
 }
 
 .cs3d-topbar-dot {
@@ -170,7 +211,7 @@
 }
 
 .corescope-3d-map.cs3d-live .maplibregl-ctrl-bottom-left {
-  bottom: 62px !important;
+  bottom: 14px !important;
 }
 
 .corescope-3d-map .maplibregl-ctrl-group {
@@ -271,7 +312,7 @@
 }
 
 .cs3d-dock.cs3d-dock-live {
-  bottom: 70px;
+  bottom: 14px;
 }
 
 .cs3d-dock.collapsed {

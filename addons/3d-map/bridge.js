@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-13.2';
+  var BRIDGE_VERSION = '2026-12-13.3';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -136,6 +136,7 @@
     active: false,
     page: null,
     host: null,
+    stage: null,
     overlay: null,
     dock: null,
     launchBtn: null,
@@ -153,6 +154,7 @@
     focusedKey: null,
     flyToken: 0,
     isFlying: false,
+    glideRaf: null,
     refresh: null,
     wsHandler: null,
     resizeObserver: null,
@@ -294,14 +296,6 @@
   }
 
   function fitOverlay() {
-    var host = state.host, overlay = state.overlay;
-    if (!host || !overlay || !overlay.parentElement) return;
-    var parentRect = overlay.parentElement.getBoundingClientRect();
-    var rect = host.getBoundingClientRect();
-    overlay.style.top = (rect.top - parentRect.top + overlay.parentElement.scrollTop) + 'px';
-    overlay.style.left = (rect.left - parentRect.left + overlay.parentElement.scrollLeft) + 'px';
-    overlay.style.width = rect.width + 'px';
-    overlay.style.height = rect.height + 'px';
     if (state.map) { try { state.map.resize(); } catch (_) {} }
   }
 
@@ -1362,7 +1356,7 @@
     if (state.flight && state.flight.active) stopFlight();
     state.orbitActive = true;
     state.orbitLastTs = 0;
-    if (state.map.getPitch() < 45) state.map.easeTo({ pitch: 64, duration: 400 });
+    if (state.map.getPitch() < 55) state.map.easeTo({ pitch: 72, duration: 450 });
     if (!state.orbitRaf) state.orbitRaf = requestAnimationFrame(orbitStep);
     updateOrbitButton();
   }
@@ -1626,12 +1620,13 @@
     var key = String(e.key || '').toLowerCase();
     if (key === 'escape') {
       if (state.flight && state.flight.active) stopFlight();
-      else { stopTour(); stopOrbit(); }
+      else { stopGlide(); stopTour(); stopOrbit(); }
       return;
     }
     if (['w', 'a', 's', 'd', 'q', 'e', 'r', 'f', ' ', 'shift', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].indexOf(key) !== -1) {
       state.keys[key] = true;
       if (!state.flight || !state.flight.active) {
+        stopGlide();
         stopOrbit();
         stopTour();
         if (!state.wasdRaf) state.wasdRaf = requestAnimationFrame(wasdStep);
@@ -1789,6 +1784,61 @@
     state.map.setLayoutProperty('cs3d-node-labels', 'visibility', state.prefs.labelsEnabled ? 'visible' : 'none');
   }
 
+  function stopGlide() {
+    state.flyToken++;
+    state.isFlying = false;
+    if (state.glideRaf) { cancelAnimationFrame(state.glideRaf); state.glideRaf = null; }
+  }
+
+  // Deterministic 60 FPS RAF camera glide (zero MapLibre flyTo terrain-snap or moveend races!)
+  function glideTo(targetLng, targetLat, targetZoom, targetPitch, targetBearing, durationMs, onDone) {
+    if (!state.map) return;
+    stopGlide();
+    var myToken = state.flyToken;
+    state.isFlying = true;
+
+    var startC = state.map.getCenter();
+    var startLng = startC.lng, startLat = startC.lat;
+    var startZoom = state.map.getZoom();
+    var startPitch = state.map.getPitch();
+    var startBearing = state.map.getBearing();
+    // Shortest angular delta for smooth bearing interpolation
+    var dBearing = ((targetBearing - startBearing + 540) % 360) - 180;
+    var startTs = 0;
+    var zoomDip = Math.min(0.85, Math.max(0.25, haversine([startLng, startLat], [targetLng, targetLat]) / 45000));
+
+    function step(ts) {
+      state.glideRaf = null;
+      if (myToken !== state.flyToken || !state.active || !state.map) return;
+      if (!startTs) startTs = ts;
+      var rawT = Math.min(1, (ts - startTs) / Math.max(200, durationMs));
+      // Smooth cubic ease-in-out
+      var e = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+
+      var curLng = startLng + (targetLng - startLng) * e;
+      var curLat = startLat + (targetLat - startLat) * e;
+      var curZoom = startZoom + (targetZoom - startZoom) * e - zoomDip * Math.sin(Math.PI * rawT);
+      var curPitch = startPitch + (targetPitch - startPitch) * e;
+      var curBearing = startBearing + dBearing * e;
+
+      state.map.jumpTo({
+        center: [curLng, curLat],
+        zoom: curZoom,
+        pitch: curPitch,
+        bearing: curBearing
+      });
+
+      if (rawT < 1) {
+        state.glideRaf = requestAnimationFrame(step);
+      } else {
+        state.isFlying = false;
+        if (typeof onDone === 'function') onDone();
+      }
+    }
+
+    state.glideRaf = requestAnimationFrame(step);
+  }
+
   function flyToNode(node, fromTour, onArrived) {
     var coord = coordinates(node);
     if (!coord || !state.map) return;
@@ -1796,8 +1846,6 @@
     stopOrbit();
     if (state.flight && state.flight.active) stopFlight();
 
-    var myToken = ++state.flyToken;
-    state.isFlying = true;
     var key = nodeKey(node);
     state.focusedKey = key || null;
     markWorldDirty();
@@ -1806,31 +1854,21 @@
       loadRepeaterReach(key, node.name || key.slice(0, 10), coord);
     }
 
-    // Adaptive cinematic flight duration based on distance so terrain & satellite tiles stream smoothly
     var cur = state.map.getCenter();
     var distKm = haversine([cur.lng, cur.lat], coord) / 1000;
     var duration = fromTour
-      ? Math.max(2200, Math.min(4000, Math.round(1800 + distKm * 30)))
-      : Math.max(1200, Math.min(2600, Math.round(1000 + distKm * 22)));
-    var nextBearing = fromTour ? ((state.map.getBearing() + 28) % 360) : state.map.getBearing();
+      ? Math.max(2600, Math.min(4600, Math.round(2100 + distKm * 38)))
+      : Math.max(1400, Math.min(3000, Math.round(1200 + distKm * 28)));
+    var targetZoom = fromTour ? 12.75 : Math.max(Math.min(state.map.getZoom(), 13.4), 12.65);
+    var targetPitch = 74;
+    var nextBearing = fromTour ? ((state.map.getBearing() + 26) % 360) : state.map.getBearing();
 
-    try { state.map.stop(); } catch (_) {}
-    state.map.once('moveend', function () {
-      if (myToken !== state.flyToken || !state.active || !state.map) return;
-      state.isFlying = false;
+    glideTo(coord[0], coord[1], targetZoom, targetPitch, nextBearing, duration, function () {
+      if (!state.active || !state.map) return;
       if (state.flight && state.flight.active) return;
       refreshElevCache(true);
       startOrbit();
       if (typeof onArrived === 'function') onArrived();
-    });
-    state.map.flyTo({
-      center: coord,
-      zoom: fromTour ? 11.75 : Math.max(Math.min(state.map.getZoom(), 12.6), 11.9),
-      pitch: 62,
-      bearing: nextBearing,
-      curve: 1.42,
-      duration: duration,
-      essential: true
     });
   }
 
@@ -2099,13 +2137,21 @@
     state.loaderEl = loader;
 
     var topbar = document.createElement('div');
-    topbar.className = 'cs3d-topbar' + (state.page === 'live' ? ' cs3d-topbar-live' : '');
+    topbar.className = 'cs3d-topbar';
     topbar.innerHTML =
       '<span class="cs3d-topbar-dot"></span>' +
       '<span>CarinthiaMesh 3D</span>' +
       '<span class="cs3d-topbar-meta" data-cs3d-top-meta>Lädt…</span>';
     parent.appendChild(topbar);
     state.topbarEl = topbar;
+
+    var exitPill = document.createElement('button');
+    exitPill.type = 'button';
+    exitPill.className = 'cs3d-exit-pill';
+    exitPill.textContent = '✕ Zurück zu 2D';
+    exitPill.title = '3D-Ansicht beenden';
+    exitPill.addEventListener('click', deactivate);
+    parent.appendChild(exitPill);
   }
 
   function setLoaderProgress(pct, text) {
@@ -2322,11 +2368,10 @@
       else startOrbit();
     });
     dock.querySelector('[data-cs3d-reset]').addEventListener('click', function () {
-      state.flyToken++;
-      state.isFlying = false;
+      stopGlide();
       stopOrbit();
       stopTour();
-      if (state.map) state.map.easeTo({ pitch: 58, bearing: 0, duration: 500 });
+      if (state.map) state.map.easeTo({ pitch: 70, bearing: 0, duration: 500 });
     });
     var precacheBtn = dock.querySelector('[data-cs3d-precache]');
     if (precacheBtn) {
@@ -2397,26 +2442,27 @@
     state.page = page;
     state.host = host;
     host.classList.add('cs3d-active');
+    document.body.classList.add('cs3d-fullscreen');
+
+    var stage = document.createElement('div');
+    stage.className = 'cs3d-stage';
+    document.body.appendChild(stage);
+    state.stage = stage;
 
     var overlay = document.createElement('div');
     overlay.className = 'corescope-3d-map' + (page === 'live' ? ' cs3d-live' : '');
     overlay.setAttribute('aria-label', '3D terrain map');
-    host.parentElement.appendChild(overlay);
+    stage.appendChild(overlay);
     state.overlay = overlay;
-
-    if (getComputedStyle(host.parentElement).position === 'static') {
-      host.parentElement.style.position = 'relative';
-    }
-    fitOverlay();
 
     if (typeof ResizeObserver === 'function') {
       state.resizeObserver = new ResizeObserver(fitOverlay);
-      state.resizeObserver.observe(host);
+      state.resizeObserver.observe(stage);
     }
 
-    buildLoaderUi(overlay.parentElement);
-    buildFlightUi(overlay.parentElement);
-    buildDock(overlay.parentElement);
+    buildLoaderUi(stage);
+    buildFlightUi(stage);
+    buildDock(stage);
     ensurePicker();
     var option = pickerFor(host) && pickerFor(host).querySelector('.cs3d-option');
     if (option) option.setAttribute('aria-pressed', 'true');
@@ -2467,8 +2513,8 @@
         container: overlay,
         style: initialStyle,
         center: [view.lng, view.lat],
-        zoom: view.zoom,
-        pitch: 58,
+        zoom: Math.max(view.zoom, 10.2),
+        pitch: 70,
         bearing: -18,
         maxPitch: 85,
         touchPitch: true,
@@ -2486,7 +2532,7 @@
 
       state.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
       ['dragstart', 'mousedown', 'touchstart', 'wheel'].forEach(function (ev) {
-        state.map.on(ev, function () { state.flyToken++; state.isFlying = false; stopOrbit(); stopTour(); });
+        state.map.on(ev, function () { stopGlide(); stopOrbit(); stopTour(); });
       });
       state.map.once('style.load', function () { makeLayers(); });
       state.map.on('load', function () {
@@ -2525,7 +2571,7 @@
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
     state.keys = {};
-    state.flyToken++;
+    stopGlide();
     state.focusedKey = null;
     if (state.elevRefreshTimer) { clearTimeout(state.elevRefreshTimer); state.elevRefreshTimer = null; }
     state.elevCache.clear();
@@ -2545,13 +2591,8 @@
     state.reachData = null;
     disconnectLiveFeed();
     if (state.map) { try { state.map.remove(); } catch (_) {} }
-    if (state.overlay) state.overlay.remove();
-    if (state.dock) state.dock.remove();
-    if (state.flightHud) state.flightHud.remove();
-    if (state.flightPad) state.flightPad.remove();
-    if (state.tourHud) state.tourHud.remove();
-    if (state.loaderEl) state.loaderEl.remove();
-    if (state.topbarEl) state.topbarEl.remove();
+    if (state.stage) state.stage.remove();
+    document.body.classList.remove('cs3d-fullscreen');
     if (state.host) {
       state.host.classList.remove('cs3d-active');
       var option = pickerFor(state.host) && pickerFor(state.host).querySelector('.cs3d-option');
@@ -2560,7 +2601,7 @@
     state.active = false;
     state.isFlying = false;
     state.terrainEnabled = false;
-    state.page = state.host = state.overlay = state.dock = state.flightHud = state.flightPad = state.tourHud = state.loaderEl = state.topbarEl = state.map = state.refresh = null;
+    state.page = state.host = state.stage = state.overlay = state.dock = state.flightHud = state.flightPad = state.tourHud = state.loaderEl = state.topbarEl = state.map = state.refresh = null;
     ensurePicker();
   }
 
