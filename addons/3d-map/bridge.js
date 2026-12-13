@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-13.6';
+  var BRIDGE_VERSION = '2026-12-13.7';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -233,21 +233,28 @@
   }
 
   function ensureNavbarLink() {
-    var nav = document.querySelector('nav, header .nav, .navbar, #nav, .top-nav');
-    if (!nav) {
-      var mapLink = document.querySelector('a[href="#/live"], a[href="#/map"]');
-      if (mapLink && mapLink.parentElement) nav = mapLink.parentElement;
-    }
-    if (!nav || nav.querySelector('[data-cs3d-nav]')) return;
-    var ref = nav.querySelector('a[href="#/live"]') || nav.querySelector('a[href="#/map"]') || nav.querySelector('a');
-    var a = document.createElement('a');
-    a.href = '#/3d';
-    a.textContent = '3D';
-    a.title = '3D-Geländekarte (Vollbild)';
-    a.setAttribute('data-cs3d-nav', '1');
-    if (ref && ref.className) a.className = ref.className.replace(/\bactive\b/g, '').trim();
-    if (ref && ref.nextSibling) nav.insertBefore(a, ref.nextSibling);
-    else nav.appendChild(a);
+    try {
+      if (document.querySelector('[data-cs3d-nav="1"]')) return;
+      var ref = document.querySelector('a[href="#/live"], a[href="#/map"]');
+      if (!ref || !ref.parentElement) return;
+      var isLi = ref.parentElement.tagName === 'LI';
+      var anchor = isLi ? ref.parentElement : ref;
+      if (!anchor.parentElement) return;
+
+      var cloned = anchor.cloneNode(true);
+      var link = isLi ? cloned.querySelector('a') : cloned;
+      if (!link) return;
+      link.setAttribute('href', '#/3d');
+      link.setAttribute('data-cs3d-nav', '1');
+      link.removeAttribute('aria-current');
+      link.classList.remove('active', 'current', 'selected');
+      // Remove any nested SVG icon so text is crisp and clean
+      var svg = link.querySelector('svg');
+      if (svg) svg.remove();
+      link.textContent = '3D';
+      link.title = '3D-Geländekarte (Vollbild)';
+      anchor.insertAdjacentElement('afterend', cloned);
+    } catch (_) {}
   }
 
   function savedView(page) {
