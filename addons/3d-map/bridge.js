@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-12.4';
+  var BRIDGE_VERSION = '2026-12-13.1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
   var REFRESH_MS = 45000;
@@ -140,10 +140,15 @@
     launchBtn: null,
     flightHud: null,
     flightPad: null,
+    tourHud: null,
     map: null,
     popup: null,
     nodes: new Map(),
     health: new Map(), // pubkey_lower -> health row
+    elevCache: new Map(), // nodeKey -> raw elevation in meters (unexaggerated)
+    elevRefreshTimer: null,
+    focusedKey: null,
+    flyToken: 0,
     refresh: null,
     wsHandler: null,
     resizeObserver: null,
@@ -312,11 +317,114 @@
     return m ? [parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255] : [0.9, 0.9, 0.95];
   }
 
+  function rawGroundElevation(lngLat) {
+    try {
+      if (!state.map) return null;
+      var e = state.map.queryTerrainElevation(lngLat, { exaggerated: false });
+      return isFinite(e) && e != null ? e : null;
+    } catch (_) { return null; }
+  }
+
   function groundElevation(lngLat) {
+    var raw = rawGroundElevation(lngLat);
+    if (raw != null) return raw;
     try {
       var e = state.map && state.map.queryTerrainElevation(lngLat);
-      return isFinite(e) && e != null ? e : 0;
-    } catch (_) { return 0; }
+      if (isFinite(e) && e != null) {
+        var ex = state.terrainEnabled ? state.prefs.exaggeration : 1.0;
+        return ex > 0 ? e / ex : e;
+      }
+    } catch (_) {}
+    return 0;
+  }
+
+  function currentEx() {
+    return state.terrainEnabled ? state.prefs.exaggeration : 1.0;
+  }
+
+  function cachedNodeElev(key, coord) {
+    var v = state.elevCache.get(key);
+    if (v != null && isFinite(v)) return v;
+    var raw = rawGroundElevation(coord);
+    if (raw != null && raw !== 0) {
+      state.elevCache.set(key, raw);
+      return raw;
+    }
+    return raw != null ? raw : 0;
+  }
+
+  function classifyReachLink(lk) {
+    var elevA = rawGroundElevation(lk.a);
+    var elevB = rawGroundElevation(lk.b);
+    if (elevA != null && (elevA !== 0 || lk.elevA === 0)) lk.elevA = elevA;
+    if (elevB != null && (elevB !== 0 || lk.elevB === 0)) lk.elevB = elevB;
+
+    var samples = 12;
+    var effR = EARTH_R * (4 / 3);
+    var startH = lk.elevA + 18;
+    var endH = lk.elevB + 18;
+    var maxRidgeM = Math.max(startH, endH);
+    var obstructed = false;
+    var validSamples = 0;
+
+    for (var i = 1; i < samples; i++) {
+      var t = i / samples;
+      var lng = lk.a[0] + (lk.b[0] - lk.a[0]) * t;
+      var lat = lk.a[1] + (lk.b[1] - lk.a[1]) * t;
+      var terr = rawGroundElevation([lng, lat]);
+      if (terr == null) continue;
+      validSamples++;
+      if (terr > maxRidgeM) maxRidgeM = terr;
+      var d1 = lk.distM * t, d2 = lk.distM * (1 - t);
+      var bulge = (d1 * d2) / (2 * effR);
+      var rayH = startH + (endH - startH) * t;
+      if (terr + bulge > rayH + 15) obstructed = true;
+    }
+    if (validSamples >= 3) {
+      lk.maxRidgeM = maxRidgeM;
+      lk.obstructed = obstructed;
+      lk.sampled = true;
+    }
+  }
+
+  function refreshElevCache() {
+    if (!state.map || !state.active) return;
+    var changed = false;
+    state.nodes.forEach(function (node, key) {
+      var c = coordinates(node);
+      if (!c) return;
+      var raw = rawGroundElevation(c);
+      if (raw != null && (raw !== 0 || !state.elevCache.has(key))) {
+        var prev = state.elevCache.get(key);
+        if (prev == null || Math.abs(prev - raw) > 1.5) {
+          state.elevCache.set(key, raw);
+          changed = true;
+        }
+      }
+    });
+    if (state.reachData && state.reachData.links3d) {
+      var direct = 0, reflex = 0;
+      state.reachData.links3d.forEach(function (lk) {
+        classifyReachLink(lk);
+        if (lk.obstructed) reflex++; else direct++;
+      });
+      if (state.reachData.directCount !== direct || state.reachData.reflexCount !== reflex) {
+        state.reachData.directCount = direct;
+        state.reachData.reflexCount = reflex;
+        updateReachBox();
+        changed = true;
+      }
+    }
+    if (state.tourActive) updateTourHud();
+    if (changed && state.map) state.map.triggerRepaint();
+  }
+
+  function scheduleElevRefresh(delayMs) {
+    if (state.elevRefreshTimer) return;
+    state.elevRefreshTimer = setTimeout(function () {
+      state.elevRefreshTimer = null;
+      refreshElevCache();
+    }, delayMs || 300);
   }
 
   function haversine(a, b) {
@@ -425,43 +533,57 @@
     }
   }
 
-  // Procedural 3D radio tower (pyramid mast + glowing beacon diamond on top)
-  function pushTower(out, base, rad, h, beaconRgb, isRepeater) {
+  // Procedural 3D radio tower (bright metallic mast + glowing beacon diamond on top)
+  function pushTower(out, base, rad, h, beaconRgb, isRepeater, isFocused) {
     var x = base[0], y = base[1], z = base[2];
     if (isRepeater) {
-      var mastDark = [0.22, 0.24, 0.34, 0.96];
-      var mastLight = [0.42, 0.45, 0.62, 0.96];
-      var top = [x, y, z + h];
-      var c0 = [x - rad, y - rad, z];
-      var c1 = [x + rad, y - rad, z];
-      var c2 = [x + rad, y + rad, z];
-      var c3 = [x - rad, y + rad, z];
+      var scale = isFocused ? 1.45 : 1.0;
+      var r = rad * scale;
+      var mh = h * scale;
+      var mastDark = isFocused ? [0.55, 0.62, 0.85, 0.98] : [0.42, 0.47, 0.64, 0.96];
+      var mastLight = isFocused ? [0.90, 0.94, 1.0, 0.98] : [0.76, 0.80, 0.92, 0.96];
+      var top = [x, y, z + mh];
+      var c0 = [x - r, y - r, z];
+      var c1 = [x + r, y - r, z];
+      var c2 = [x + r, y + r, z];
+      var c3 = [x - r, y + r, z];
       pushTri(out, c0, c1, top, mastLight);
       pushTri(out, c1, c2, top, mastDark);
       pushTri(out, c2, c3, top, mastLight);
       pushTri(out, c3, c0, top, mastDark);
 
-      // Glowing beacon octahedron at mast tip
-      var br = rad * 1.15;
-      var bz = z + h + br * 0.7;
-      var bt = [x, y, bz + br * 1.2];
+      // Subtle glowing base collar on summit
+      var bPad = r * 1.45;
+      var baseCol = [beaconRgb[0], beaconRgb[1], beaconRgb[2], isFocused ? 0.65 : 0.35];
+      pushQuad(out,
+        [x - bPad, y - bPad, z + r * 0.12],
+        [x + bPad, y - bPad, z + r * 0.12],
+        [x + bPad, y + bPad, z + r * 0.12],
+        [x - bPad, y + bPad, z + r * 0.12],
+        baseCol
+      );
+
+      // High-contrast glowing beacon octahedron at mast tip
+      var br = r * 1.35;
+      var bz = z + mh + br * 0.65;
+      var bt = [x, y, bz + br * 1.25];
       var bb = [x, y, bz - br * 1.0];
       var b0 = [x - br, y, bz], b1 = [x, y - br, bz], b2 = [x + br, y, bz], b3 = [x, y + br, bz];
-      var bcHi = [Math.min(1, beaconRgb[0] + 0.18), Math.min(1, beaconRgb[1] + 0.18), Math.min(1, beaconRgb[2] + 0.18), 1.0];
-      var bcLo = [beaconRgb[0] * 0.85, beaconRgb[1] * 0.85, beaconRgb[2] * 0.85, 1.0];
+      var bcHi = [Math.min(1, beaconRgb[0] + 0.25), Math.min(1, beaconRgb[1] + 0.25), Math.min(1, beaconRgb[2] + 0.25), 1.0];
+      var bcLo = [Math.min(1, beaconRgb[0] * 0.9 + 0.08), Math.min(1, beaconRgb[1] * 0.9 + 0.08), Math.min(1, beaconRgb[2] * 0.9 + 0.08), 1.0];
       pushTri(out, b0, b1, bt, bcHi); pushTri(out, b1, b2, bt, bcLo);
       pushTri(out, b2, b3, bt, bcHi); pushTri(out, b3, b0, bt, bcLo);
       pushTri(out, b1, b0, bb, bcLo); pushTri(out, b2, b1, bb, bcHi);
       pushTri(out, b3, b2, bb, bcLo); pushTri(out, b0, b3, bb, bcHi);
     } else {
       // Compact 3D diamond pin for companion / room / sensor
-      var pr = rad * 0.82;
-      var pz = z + h * 0.55;
+      var pr = rad * 0.92;
+      var pz = z + h * 0.52;
       var pt = [x, y, pz + pr * 1.4];
       var pb = [x, y, z];
       var p0 = [x - pr, y, pz], p1 = [x, y - pr, pz], p2 = [x + pr, y, pz], p3 = [x, y + pr, pz];
-      var cHi = [beaconRgb[0], beaconRgb[1], beaconRgb[2], 0.95];
-      var cLo = [beaconRgb[0] * 0.72, beaconRgb[1] * 0.72, beaconRgb[2] * 0.72, 0.95];
+      var cHi = [Math.min(1, beaconRgb[0] + 0.15), Math.min(1, beaconRgb[1] + 0.15), Math.min(1, beaconRgb[2] + 0.15), 0.96];
+      var cLo = [beaconRgb[0] * 0.78, beaconRgb[1] * 0.78, beaconRgb[2] * 0.78, 0.96];
       pushTri(out, p0, p1, pt, cHi); pushTri(out, p1, p2, pt, cLo);
       pushTri(out, p2, p3, pt, cHi); pushTri(out, p3, p0, pt, cLo);
       pushTri(out, p1, p0, pb, cLo); pushTri(out, p2, p1, pb, cHi);
@@ -537,16 +659,16 @@
       var origin = [originM.x, originM.y, originM.z];
       var mScale = originM.meterInMercatorCoordinateUnits();
       var zoom = state.map.getZoom();
-      // Zoom-adaptive tower sizing (never bulky when zoomed out, crisp up close)
-      var scaleFactor = Math.max(0.45, Math.min(3.5, Math.pow(2, 11.2 - zoom) * 0.55));
-      var towerH = 120 * scaleFactor * mScale;
-      var towerR = 26 * scaleFactor * mScale;
-      var ex = state.terrainEnabled ? state.prefs.exaggeration : 1.0;
+      // Zoom-adaptive tower sizing (crisp up close and unmistakably visible across valleys)
+      var scaleFactor = Math.max(0.75, Math.min(4.0, Math.pow(2, 11.4 - zoom) * 0.72));
+      var towerH = 145 * scaleFactor * mScale;
+      var towerR = 28 * scaleFactor * mScale;
+      var ex = currentEx();
 
       var verts = [];
       var bounds = state.map.getBounds();
 
-      // 1. 3D Towers & Pins (only within padded viewport bounds for high FPS)
+      // 1. 3D Towers & Pins (cached elevations -> 0 terrain queries per frame!)
       var pad = 0.25;
       var minLng = bounds.getWest() - pad, maxLng = bounds.getEast() + pad;
       var minLat = bounds.getSouth() - pad, maxLat = bounds.getNorth() + pad;
@@ -559,23 +681,33 @@
         if (!c || c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat) return;
         var role = String(node.role || 'unknown').toLowerCase();
         if (!matchesRole(role)) return;
-        var elev = groundElevation(c) * ex;
+        var key = nodeKey(node);
+        var elev = cachedNodeElev(key, c) * ex;
         var m = MC.fromLngLat(c, elev);
         var rel = [m.x - origin[0], m.y - origin[1], m.z - origin[2]];
-        var rgb = hexRgb(nodeBeaconColor(role, nodeKey(node)));
-        pushTower(verts, rel, towerR, towerH, rgb, role === 'repeater');
+        var rgb = hexRgb(nodeBeaconColor(role, key));
+        var isFocused = Boolean(state.focusedKey && key === state.focusedKey);
+        pushTower(verts, rel, towerR, towerH, rgb, role === 'repeater', isFocused);
         drawn++;
       });
 
-      // 2. Airborne 3D Reach Links (floating parabolic arches above mountains)
+      // 2. Airborne 3D Reach Links (Direct LOS = Cyan/Amber taut beam · Obstructed/Reflexion = Violet arch over ridge)
       if (state.reachData && state.reachData.links3d) {
-        var reachW = 14 * scaleFactor * mScale;
+        var reachW = 13 * scaleFactor * mScale;
+        var mastOffsetM = Math.max(25, 115 * scaleFactor);
         state.reachData.links3d.forEach(function (lk) {
-          var steps = 16;
+          var steps = 18;
           var pts = [];
-          var zA = (lk.elevA + 15) * ex;
-          var zB = (lk.elevB + 15) * ex;
-          var arcLift = Math.max(180, Math.min(2800, lk.distM * 0.065)) * ex;
+          var zA = (lk.elevA + mastOffsetM) * ex;
+          var zB = (lk.elevB + mastOffsetM) * ex;
+          var midBase = (zA + zB) * 0.5;
+          var arcLift;
+          if (lk.obstructed && lk.maxRidgeM) {
+            var ridgeTarget = (lk.maxRidgeM + 120) * ex;
+            arcLift = Math.max(220 * ex, ridgeTarget - midBase);
+          } else {
+            arcLift = Math.max(45, Math.min(480, lk.distM * 0.014)) * ex;
+          }
           for (var i = 0; i <= steps; i++) {
             var t = i / steps;
             var lng = lk.a[0] + (lk.b[0] - lk.a[0]) * t;
@@ -584,8 +716,10 @@
             var pm = MC.fromLngLat([lng, lat], alt);
             pts.push([pm.x - origin[0], pm.y - origin[1], pm.z - origin[2]]);
           }
-          var col = lk.bidir ? [0.13, 0.83, 0.93, 0.88] : [0.96, 0.62, 0.04, 0.65];
-          pushAirRibbon(verts, pts, reachW * (lk.bidir ? 1.1 : 0.75), col);
+          var col = lk.obstructed
+            ? [0.74, 0.45, 0.98, 0.72]
+            : (lk.bidir ? [0.13, 0.83, 0.93, 0.90] : [0.96, 0.62, 0.04, 0.68]);
+          pushAirRibbon(verts, pts, reachW * (lk.bidir && !lk.obstructed ? 1.12 : 0.82), col);
         });
       }
 
@@ -1073,11 +1207,14 @@
     if (!state.reachData) { box.innerHTML = ''; return; }
     var d = state.reachData;
     box.classList.add('visible', 'clear');
+    var losInfo = (d.directCount != null && d.reflexCount != null)
+      ? (d.directCount + ' direkt · ' + d.reflexCount + ' Reflexion')
+      : (d.bidir + ' bidir.');
     box.innerHTML =
       '<div class="cs3d-los-head"><span>Reach: ' + escHtml(d.name) + '</span>' +
       '<button type="button" class="cs3d-icon-btn" data-cs3d-reach-clear>×</button></div>' +
-      '<div><strong>' + d.total + ' 3D-Links</strong> (' + d.bidir + ' bidir.) · Max ' + d.maxKm.toFixed(1) + ' km</div>' +
-      '<div style="opacity:.82;font-size:10px;">Türkis = bidirektional · Orange = einseitig</div>';
+      '<div><strong>' + d.total + ' 3D-Links</strong> (' + losInfo + ') · Max ' + d.maxKm.toFixed(1) + ' km</div>' +
+      '<div style="opacity:.82;font-size:10px;">Türkis = LOS bidir · Orange = einseitig · Violett = Reflexion</div>';
     var clr = box.querySelector('[data-cs3d-reach-clear]');
     if (clr) clr.addEventListener('click', clearReach);
   }
@@ -1092,8 +1229,10 @@
       var links3d = [];
       var labelFeatures = [];
       var bidirCount = 0;
+      var directCount = 0;
+      var reflexCount = 0;
       var maxKm = 0;
-      var elevA = groundElevation(originCoord);
+      var elevA = cachedNodeElev(pubkey, originCoord);
 
       links.slice(0, 36).forEach(function (lk) {
         var c = coordinates(lk);
@@ -1103,7 +1242,21 @@
         var distM = haversine(originCoord, c);
         var distKm = isFinite(lk.distance_km) ? Number(lk.distance_km) : (distM / 1000);
         if (distKm > maxKm) maxKm = distKm;
-        links3d.push({ a: originCoord, b: c, elevA: elevA, elevB: groundElevation(c), distM: distM, bidir: bidir });
+        var targetKey = lk.pubkey || '';
+        var item = {
+          a: originCoord,
+          b: c,
+          elevA: elevA,
+          elevB: targetKey ? cachedNodeElev(targetKey, c) : groundElevation(c),
+          distM: distM,
+          bidir: bidir,
+          obstructed: false,
+          maxRidgeM: 0,
+          sampled: false
+        };
+        classifyReachLink(item);
+        if (item.obstructed) reflexCount++; else directCount++;
+        links3d.push(item);
         if (bidir && labelFeatures.length < 16) {
           labelFeatures.push({
             type: 'Feature',
@@ -1118,12 +1271,15 @@
         name: name || (data.node && data.node.name) || pubkey.slice(0, 10),
         total: links3d.length,
         bidir: bidirCount,
+        directCount: directCount,
+        reflexCount: reflexCount,
         maxKm: maxKm,
         links3d: links3d,
         labelFeatures: labelFeatures
       };
       updateReachLabels();
       updateReachBox();
+      if (state.tourActive) updateTourHud();
       if (state.map) state.map.triggerRepaint();
     } catch (err) {
       console.warn('[corescope-3d] reach fetch failed', err);
@@ -1167,9 +1323,10 @@
   }
 
   function stopTour() {
-    if (!state.tourActive) return;
+    if (!state.tourActive && !state.tourTimer) return;
     state.tourActive = false;
     if (state.tourTimer) { clearTimeout(state.tourTimer); state.tourTimer = null; }
+    if (state.tourHud) state.tourHud.classList.remove('visible');
     updateTourButton();
   }
 
@@ -1181,12 +1338,43 @@
     btn.textContent = state.tourActive ? 'Stop Tour' : 'Tour';
   }
 
+  function updateTourHud() {
+    if (!state.tourHud) return;
+    if (!state.tourActive || !state.tourStops.length) {
+      state.tourHud.classList.remove('visible');
+      return;
+    }
+    var curIdx = (state.tourIdx - 1 + state.tourStops.length) % state.tourStops.length;
+    var node = state.tourStops[curIdx];
+    var c = coordinates(node);
+    var elev = c ? Math.round(cachedNodeElev(nodeKey(node), c)) : 0;
+    var linkTxt = (state.reachData && state.reachData.key === nodeKey(node))
+      ? (' · ' + state.reachData.total + ' Links')
+      : '';
+    state.tourHud.classList.add('visible');
+    var info = state.tourHud.querySelector('[data-cs3d-tour-info]');
+    if (info) {
+      info.innerHTML =
+        '<span>🏔 ' + escHtml(node.name || nodeKey(node).slice(0, 10)) + '</span> ' +
+        '<span class="cs3d-tour-meta">' +
+          (elev > 0 ? (elev + ' m · ') : '') +
+          'Stopp ' + (curIdx + 1) + '/' + state.tourStops.length + linkTxt +
+        '</span>';
+    }
+  }
+
   function nextTourStop() {
     if (!state.tourActive || !state.tourStops.length || !state.map) return;
+    if (state.tourTimer) { clearTimeout(state.tourTimer); state.tourTimer = null; }
     var node = state.tourStops[state.tourIdx % state.tourStops.length];
     state.tourIdx++;
-    flyToNode(node, true);
-    state.tourTimer = setTimeout(nextTourStop, 9500);
+    updateTourHud();
+    flyToNode(node, true, function () {
+      if (!state.tourActive) return;
+      refreshElevCache();
+      updateTourHud();
+      state.tourTimer = setTimeout(nextTourStop, 7800);
+    });
   }
 
   function startTour() {
@@ -1293,13 +1481,13 @@
 
     var k = state.keys;
     var turnInput = (k.d || k.arrowright ? 1 : 0) - (k.a || k.arrowleft ? 1 : 0);
-    var climbInput = (k.r || k.arrowup || k[' '] ? 1 : 0) - (k.f || k.arrowdown || k.shift ? 1 : 0);
-    var throttle = (k.w ? 1 : 0) - (k.s ? 1 : 0);
+    var climbInput = (k.w || k.arrowup || k.r ? 1 : 0) - (k.s || k.arrowdown || k.f ? 1 : 0);
+    var throttle = (k.shift ? 1 : 0) - (k[' '] ? 1 : 0);
 
-    fl.speed = Math.max(90, Math.min(520, fl.speed + throttle * 180 * dt));
-    fl.heading = (fl.heading + turnInput * 65 * dt + 360) % 360;
+    fl.speed = Math.max(95, Math.min(540, fl.speed + throttle * 200 * dt));
+    fl.heading = (fl.heading + turnInput * 62 * dt + 360) % 360;
     // Smooth banking & pitch feel
-    var targetBank = turnInput * 34;
+    var targetBank = turnInput * 32;
     fl.bank += (targetBank - fl.bank) * Math.min(1, dt * 8);
     var targetPitch = climbInput * 22;
     fl.pitch += (targetPitch - fl.pitch) * Math.min(1, dt * 7);
@@ -1312,20 +1500,22 @@
     fl.lng += dLng;
 
     var gElev = groundElevation([fl.lng, fl.lat]);
-    fl.alt = Math.max(gElev + 85, Math.min(5500, fl.alt + climbInput * 240 * dt));
+    fl.alt = Math.max(gElev + 90, Math.min(5500, fl.alt + climbInput * 250 * dt));
 
     fl.trail.push([fl.lng, fl.lat, fl.alt]);
     if (fl.trail.length > 28) fl.trail.shift();
 
-    // Third-person chase camera slightly behind the paper plane
-    var camBack = 0.0085;
+    // Smooth altitude-adaptive 3rd-person chase camera behind the paper plane
+    var altRatio = Math.max(0, Math.min(1, (fl.alt - 800) / 3600));
+    var camBack = 0.0075 + altRatio * 0.0055;
+    var camZoom = 13.15 - altRatio * 1.0;
     var camLat = fl.lat - Math.cos(rad) * camBack;
     var camLng = fl.lng - Math.sin(rad) * (camBack / Math.max(0.2, Math.cos(fl.lat * Math.PI / 180)));
     state.map.jumpTo({
       center: [camLng, camLat],
       bearing: fl.heading,
-      pitch: 72,
-      zoom: 13.0
+      pitch: 71 - altRatio * 6,
+      zoom: camZoom
     });
     state.map.triggerRepaint();
 
@@ -1535,25 +1725,45 @@
     state.map.setLayoutProperty('cs3d-node-labels', 'visibility', state.prefs.labelsEnabled ? 'visible' : 'none');
   }
 
-  function flyToNode(node, fromTour) {
+  function flyToNode(node, fromTour, onArrived) {
     var coord = coordinates(node);
     if (!coord || !state.map) return;
     if (!fromTour) stopTour();
     stopOrbit();
     if (state.flight && state.flight.active) stopFlight();
+
+    var myToken = ++state.flyToken;
     var key = nodeKey(node);
+    state.focusedKey = key || null;
     var role = String(node.role || '').toLowerCase();
     if (role === 'repeater' && key) {
       loadRepeaterReach(key, node.name || key.slice(0, 10), coord);
     }
+
+    // Adaptive cinematic flight duration based on distance so terrain & satellite tiles stream smoothly
+    var cur = state.map.getCenter();
+    var distKm = haversine([cur.lng, cur.lat], coord) / 1000;
+    var duration = fromTour
+      ? Math.max(2200, Math.min(4000, Math.round(1800 + distKm * 30)))
+      : Math.max(1200, Math.min(2600, Math.round(1000 + distKm * 22)));
+    var nextBearing = fromTour ? ((state.map.getBearing() + 28) % 360) : state.map.getBearing();
+
+    try { state.map.stop(); } catch (_) {}
     state.map.once('moveend', function () {
-      if (state.active && state.map && !(state.flight && state.flight.active)) startOrbit();
+      if (myToken !== state.flyToken || !state.active || !state.map) return;
+      if (state.flight && state.flight.active) return;
+      scheduleElevRefresh(150);
+      startOrbit();
+      if (typeof onArrived === 'function') onArrived();
     });
     state.map.flyTo({
       center: coord,
-      zoom: Math.max(state.map.getZoom(), 12.2),
-      pitch: 65,
-      duration: 1200
+      zoom: fromTour ? 11.75 : Math.max(Math.min(state.map.getZoom(), 12.6), 11.9),
+      pitch: 62,
+      bearing: nextBearing,
+      curve: 1.42,
+      duration: duration,
+      essential: true
     });
   }
 
@@ -1579,6 +1789,7 @@
       }
 
       if (props.role === 'repeater' && props.key) {
+        state.focusedKey = props.key;
         loadRepeaterReach(props.key, props.name, coord);
       }
 
@@ -1814,14 +2025,30 @@
     parent.appendChild(hud);
     state.flightHud = hud;
 
+    var tourHud = document.createElement('div');
+    tourHud.className = 'cs3d-tour-hud';
+    tourHud.innerHTML =
+      '<div data-cs3d-tour-info>🏔 Gipfeltour…</div>' +
+      '<button type="button" data-cs3d-tour-next title="Nächster Gipfel">Weiter ▸</button>' +
+      '<button type="button" data-cs3d-tour-stop title="Tour beenden">Stop</button>';
+    tourHud.querySelector('[data-cs3d-tour-next]').addEventListener('click', function () {
+      if (state.tourActive) nextTourStop();
+    });
+    tourHud.querySelector('[data-cs3d-tour-stop]').addEventListener('click', function () {
+      stopTour();
+      stopOrbit();
+    });
+    parent.appendChild(tourHud);
+    state.tourHud = tourHud;
+
     var pad = document.createElement('div');
     pad.className = 'cs3d-flight-pad' + (state.page === 'live' ? ' cs3d-pad-live' : '');
     pad.innerHTML =
-      '<button type="button" data-k="r" title="Steigen">▲</button>' +
-      '<button type="button" data-k="w" title="Gas">⚡</button>' +
-      '<button type="button" data-k="f" title="Sinken">▼</button>' +
+      '<button type="button" data-k="w" title="Steigen">▲</button>' +
+      '<button type="button" data-k="shift" title="Boost">⚡</button>' +
+      '<button type="button" data-k="s" title="Sinken">▼</button>' +
       '<button type="button" data-k="a" title="Links">◀</button>' +
-      '<button type="button" data-k="s" title="Bremsen">–</button>' +
+      '<button type="button" data-k=" " title="Bremsen">–</button>' +
       '<button type="button" data-k="d" title="Rechts">▶</button>';
     pad.querySelectorAll('button').forEach(function (b) {
       var key = b.getAttribute('data-k');
@@ -1871,42 +2098,47 @@
             '<button type="button" data-cs3d-bm="satellite">Satellit</button>' +
           '</div>' +
         '</div>' +
-        '<div class="cs3d-row">' +
-          '<div class="cs3d-label"><span>Lichtstimmung</span></div>' +
-          '<div class="cs3d-seg">' +
-            '<button type="button" data-cs3d-mood="day">Tag</button>' +
-            '<button type="button" data-cs3d-mood="sunset">Sunset</button>' +
-            '<button type="button" data-cs3d-mood="neon">Neon</button>' +
-          '</div>' +
-        '</div>' +
-        '<div class="cs3d-row">' +
-          '<div class="cs3d-label"><span>Nodes filtern</span></div>' +
-          '<div class="cs3d-seg cs3d-seg-4">' +
-            '<button type="button" data-cs3d-role="all">Alle</button>' +
-            '<button type="button" data-cs3d-role="repeater">RPT</button>' +
-            '<button type="button" data-cs3d-role="companion">Comp</button>' +
-            '<button type="button" data-cs3d-role="other">Sonst</button>' +
-          '</div>' +
-        '</div>' +
-        '<div class="cs3d-row">' +
-          '<div class="cs3d-label"><span>Neigung (Tilt)</span></div>' +
-          '<div class="cs3d-seg">' +
-            '<button type="button" data-cs3d-pitch="0">Drauf 0°</button>' +
-            '<button type="button" data-cs3d-pitch="50">Schräg 50°</button>' +
-            '<button type="button" data-cs3d-pitch="72">Alpin 72°</button>' +
-          '</div>' +
-        '</div>' +
-        '<div class="cs3d-row">' +
-          '<div class="cs3d-label"><span>Überhöhung</span><span data-cs3d-ex-val>' + state.prefs.exaggeration.toFixed(2) + '×</span></div>' +
-          '<input type="range" class="cs3d-slider" data-cs3d-ex min="1.0" max="2.5" step="0.05" value="' + state.prefs.exaggeration + '">' +
-        '</div>' +
-        '<label class="cs3d-toggle-row"><span>Node-Namen anzeigen</span><input type="checkbox" data-cs3d-labels ' + (state.prefs.labelsEnabled ? 'checked' : '') + '></label>' +
         liveToggleHtml +
+        '<details class="cs3d-more">' +
+          '<summary>Erweitert (Licht, Filter, Tilt)</summary>' +
+          '<div class="cs3d-more-body">' +
+            '<div class="cs3d-row">' +
+              '<div class="cs3d-label"><span>Lichtstimmung</span></div>' +
+              '<div class="cs3d-seg">' +
+                '<button type="button" data-cs3d-mood="day">Tag</button>' +
+                '<button type="button" data-cs3d-mood="sunset">Sunset</button>' +
+                '<button type="button" data-cs3d-mood="neon">Neon</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="cs3d-row">' +
+              '<div class="cs3d-label"><span>Nodes filtern</span></div>' +
+              '<div class="cs3d-seg cs3d-seg-4">' +
+                '<button type="button" data-cs3d-role="all">Alle</button>' +
+                '<button type="button" data-cs3d-role="repeater">RPT</button>' +
+                '<button type="button" data-cs3d-role="companion">Comp</button>' +
+                '<button type="button" data-cs3d-role="other">Sonst</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="cs3d-row">' +
+              '<div class="cs3d-label"><span>Neigung (Tilt)</span></div>' +
+              '<div class="cs3d-seg">' +
+                '<button type="button" data-cs3d-pitch="0">Drauf 0°</button>' +
+                '<button type="button" data-cs3d-pitch="50">Schräg 50°</button>' +
+                '<button type="button" data-cs3d-pitch="72">Alpin 72°</button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="cs3d-row">' +
+              '<div class="cs3d-label"><span>Überhöhung</span><span data-cs3d-ex-val>' + state.prefs.exaggeration.toFixed(2) + '×</span></div>' +
+              '<input type="range" class="cs3d-slider" data-cs3d-ex min="1.0" max="2.5" step="0.05" value="' + state.prefs.exaggeration + '">' +
+            '</div>' +
+            '<label class="cs3d-toggle-row"><span>Node-Namen anzeigen</span><input type="checkbox" data-cs3d-labels ' + (state.prefs.labelsEnabled ? 'checked' : '') + '></label>' +
+          '</div>' +
+        '</details>' +
         '<div class="cs3d-actions">' +
           '<button type="button" class="cs3d-btn" data-cs3d-reset>Nord</button>' +
           '<button type="button" class="cs3d-btn cs3d-btn-primary" data-cs3d-exit>Zurück zu 2D</button>' +
         '</div>' +
-        '<div class="cs3d-hint">PC: WASD fliegen · Q/E drehen · R/F Höhe/Tilt</div>' +
+        '<div class="cs3d-hint">PC: WASD fliegen · Q/E drehen · R/F Tilt</div>' +
       '</div>';
 
     dock.querySelector('[data-cs3d-collapse]').addEventListener('click', function () {
@@ -2090,9 +2322,14 @@
         attributionControl: true
       });
 
+      var revealOverlay = function () {
+        if (state.overlay) state.overlay.classList.add('cs3d-ready');
+      };
+      setTimeout(revealOverlay, 500);
+
       state.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
       ['dragstart', 'mousedown', 'touchstart', 'wheel'].forEach(function (ev) {
-        state.map.on(ev, function () { stopOrbit(); stopTour(); });
+        state.map.on(ev, function () { state.flyToken++; stopOrbit(); stopTour(); });
       });
       state.map.once('style.load', function () { makeLayers(); });
       state.map.on('load', function () {
@@ -2101,6 +2338,15 @@
         bindNodeInteractions();
         refreshNodes();
         refreshHealth();
+        revealOverlay();
+        scheduleElevRefresh(250);
+      });
+      state.map.on('idle', function () {
+        revealOverlay();
+        scheduleElevRefresh(150);
+      });
+      state.map.on('sourcedata', function (ev) {
+        if (ev && ev.sourceId === 'cs3d-terrain' && ev.isSourceLoaded) scheduleElevRefresh(350);
       });
       state.map.on('moveend', persistView);
       state.map.on('error', function (event) { console.warn('[corescope-3d] MapLibre error', event && event.error); });
@@ -2118,6 +2364,10 @@
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
     state.keys = {};
+    state.flyToken++;
+    state.focusedKey = null;
+    if (state.elevRefreshTimer) { clearTimeout(state.elevRefreshTimer); state.elevRefreshTimer = null; }
+    state.elevCache.clear();
     if (state.wasdRaf) { cancelAnimationFrame(state.wasdRaf); state.wasdRaf = null; }
     stopFlight();
     stopTour();
@@ -2138,6 +2388,7 @@
     if (state.dock) state.dock.remove();
     if (state.flightHud) state.flightHud.remove();
     if (state.flightPad) state.flightPad.remove();
+    if (state.tourHud) state.tourHud.remove();
     if (state.host) {
       state.host.classList.remove('cs3d-active');
       var option = pickerFor(state.host) && pickerFor(state.host).querySelector('.cs3d-option');
@@ -2145,7 +2396,7 @@
     }
     state.active = false;
     state.terrainEnabled = false;
-    state.page = state.host = state.overlay = state.dock = state.flightHud = state.flightPad = state.map = state.refresh = null;
+    state.page = state.host = state.overlay = state.dock = state.flightHud = state.flightPad = state.tourHud = state.map = state.refresh = null;
     ensurePicker();
   }
 
