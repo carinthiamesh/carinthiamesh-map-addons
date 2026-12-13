@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-13.3';
+  var BRIDGE_VERSION = '2026-12-13.4';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -112,6 +112,7 @@
         exaggeration: (p && isFinite(p.exaggeration)) ? Math.min(2.5, Math.max(1.0, Number(p.exaggeration))) : 1.0,
         arcsEnabled: (p && typeof p.arcsEnabled === 'boolean') ? p.arcsEnabled : true,
         labelsEnabled: (p && typeof p.labelsEnabled === 'boolean') ? p.labelsEnabled : true,
+        schemaCheck: (p && typeof p.schemaCheck === 'boolean') ? p.schemaCheck : false,
         roleFilter: (p && typeof p.roleFilter === 'string') ? p.roleFilter : 'all',
         collapsed: (p && typeof p.collapsed === 'boolean') ? p.collapsed : defaultCollapsed
       };
@@ -122,6 +123,7 @@
         exaggeration: 1.0,
         arcsEnabled: true,
         labelsEnabled: true,
+        schemaCheck: false,
         roleFilter: 'all',
         collapsed: defaultCollapsed
       };
@@ -143,6 +145,11 @@
     flightHud: null,
     flightPad: null,
     tourHud: null,
+    demoCard: null,
+    demoActive: false,
+    demoMode: '1hop',
+    demoTimers: [],
+    demoBeams: [], // [{ a, b, elevA, elevB, colorRgb, widthMul }]
     loaderEl: null,
     topbarEl: null,
     map: null,
@@ -511,8 +518,17 @@
     return state.health.get(String(pubkey).toLowerCase()) || null;
   }
 
-  function nodeBeaconColor(role, pubkey) {
+  var SCHEMA_RE = /^AT-[A-Z]{1,2}-.+/i;
+
+  function isSchemaCompliant(name) {
+    return SCHEMA_RE.test(String(name || '').trim());
+  }
+
+  function nodeBeaconColor(role, pubkey, name) {
     if (role === 'repeater') {
+      if (state.prefs && state.prefs.schemaCheck) {
+        return isSchemaCompliant(name) ? '#22c55e' : '#ec4899';
+      }
       var h = getHealthFor(pubkey);
       if (h) {
         if (h.status === 'online' || h.online === 1) return '#22c55e';
@@ -732,7 +748,7 @@
         var elev = cachedNodeElev(key, c) * ex;
         var m = MC.fromLngLat(c, elev);
         var rel = [m.x - origin[0], m.y - origin[1], m.z - origin[2]];
-        var rgb = hexRgb(nodeBeaconColor(role, key));
+        var rgb = hexRgb(nodeBeaconColor(role, key, node.name));
         var isFocused = Boolean(state.focusedKey && key === state.focusedKey);
         pushTower(verts, rel, towerR, towerH, rgb, role === 'repeater', isFocused);
         drawn++;
@@ -770,6 +786,19 @@
           var hm = MC.fromLngLat(lr.hitCoord, (lr.hitElev + 20) * ex);
           pushTower(verts, [hm.x - origin[0], hm.y - origin[1], hm.z - origin[2]], towerR * 1.4, towerH * 1.2, [1.0, 0.15, 0.15], false, false);
         }
+      }
+
+      // 4. MeshCore Explainer Demo 3D Beams (straight mast-to-mast / red blocked / green direct)
+      if (state.demoBeams && state.demoBeams.length) {
+        var demoW = 16 * scaleFactor * mScale;
+        state.demoBeams.forEach(function (bm) {
+          var pA = MC.fromLngLat(bm.a, (bm.elevA + 45) * ex);
+          var pB = MC.fromLngLat(bm.b, (bm.elevB + 45) * ex);
+          pushAirRibbon(verts, [
+            [pA.x - origin[0], pA.y - origin[1], pA.z - origin[2]],
+            [pB.x - origin[0], pB.y - origin[1], pB.z - origin[2]]
+          ], demoW * (bm.widthMul || 1.0), bm.colorRgb);
+        });
       }
 
       this.staticOrigin = origin;
@@ -1656,7 +1685,7 @@
           key: key,
           name: String(node.name || key.slice(0, 10)),
           role: role,
-          color: nodeBeaconColor(role, key)
+          color: nodeBeaconColor(role, key, node.name)
         }
       });
     });
@@ -1677,6 +1706,7 @@
     if (!state.map || !state.map.getSource('cs3d-nodes')) return;
     state.map.getSource('cs3d-nodes').setData(featureCollection());
     updateTopbar();
+    updateSchemaStats();
     markWorldDirty();
   }
 
@@ -1790,8 +1820,8 @@
     if (state.glideRaf) { cancelAnimationFrame(state.glideRaf); state.glideRaf = null; }
   }
 
-  // Deterministic 60 FPS RAF camera glide (zero MapLibre flyTo terrain-snap or moveend races!)
-  function glideTo(targetLng, targetLat, targetZoom, targetPitch, targetBearing, durationMs, onDone) {
+  // Deterministic 60 FPS RAF aerial arc glide with continuous rotation (zero bumps over mountains!)
+  function glideTo(targetLng, targetLat, targetZoom, targetPitch, targetBearing, durationMs, onDone, keepRotating) {
     if (!state.map) return;
     stopGlide();
     var myToken = state.flyToken;
@@ -1802,24 +1832,30 @@
     var startZoom = state.map.getZoom();
     var startPitch = state.map.getPitch();
     var startBearing = state.map.getBearing();
-    // Shortest angular delta for smooth bearing interpolation
     var dBearing = ((targetBearing - startBearing + 540) % 360) - 180;
     var startTs = 0;
-    var zoomDip = Math.min(0.85, Math.max(0.25, haversine([startLng, startLat], [targetLng, targetLat]) / 45000));
+    var distKm = haversine([startLng, startLat], [targetLng, targetLat]) / 1000;
+    // High parabolic aerial arc so the camera glides cleanly above mountain ridges without bumping!
+    var zoomDip = Math.min(2.1, Math.max(0.85, distKm / 20));
+    var pitchDip = Math.min(16, Math.max(6, distKm * 0.35));
 
     function step(ts) {
       state.glideRaf = null;
       if (myToken !== state.flyToken || !state.active || !state.map) return;
       if (!startTs) startTs = ts;
-      var rawT = Math.min(1, (ts - startTs) / Math.max(200, durationMs));
+      var elapsedMs = ts - startTs;
+      var rawT = Math.min(1, elapsedMs / Math.max(200, durationMs));
       // Smooth cubic ease-in-out
       var e = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+      var arc = Math.sin(Math.PI * rawT);
 
       var curLng = startLng + (targetLng - startLng) * e;
       var curLat = startLat + (targetLat - startLat) * e;
-      var curZoom = startZoom + (targetZoom - startZoom) * e - zoomDip * Math.sin(Math.PI * rawT);
-      var curPitch = startPitch + (targetPitch - startPitch) * e;
-      var curBearing = startBearing + dBearing * e;
+      var curZoom = startZoom + (targetZoom - startZoom) * e - zoomDip * arc;
+      var curPitch = startPitch + (targetPitch - startPitch) * e - pitchDip * arc;
+      var curBearing = keepRotating
+        ? (startBearing + ORBIT_DEG_PER_SEC * (elapsedMs / 1000))
+        : (startBearing + dBearing * e);
 
       state.map.jumpTo({
         center: [curLng, curLat],
@@ -1857,19 +1893,217 @@
     var cur = state.map.getCenter();
     var distKm = haversine([cur.lng, cur.lat], coord) / 1000;
     var duration = fromTour
-      ? Math.max(2600, Math.min(4600, Math.round(2100 + distKm * 38)))
-      : Math.max(1400, Math.min(3000, Math.round(1200 + distKm * 28)));
+      ? Math.max(2800, Math.min(4800, Math.round(2200 + distKm * 42)))
+      : Math.max(1600, Math.min(3200, Math.round(1300 + distKm * 30)));
     var targetZoom = fromTour ? 12.75 : Math.max(Math.min(state.map.getZoom(), 13.4), 12.65);
     var targetPitch = 74;
-    var nextBearing = fromTour ? ((state.map.getBearing() + 26) % 360) : state.map.getBearing();
 
-    glideTo(coord[0], coord[1], targetZoom, targetPitch, nextBearing, duration, function () {
+    glideTo(coord[0], coord[1], targetZoom, targetPitch, state.map.getBearing(), duration, function () {
       if (!state.active || !state.map) return;
       if (state.flight && state.flight.active) return;
       refreshElevCache(true);
       startOrbit();
       if (typeof onArrived === 'function') onArrived();
+    }, true);
+  }
+
+  // ---- Interactive MeshCore Explainer Demo (0-Hop / 1-Hop / Multi-Hop / Flood vs Direct)
+  function clearDemoTimers() {
+    state.demoTimers.forEach(function (id) { clearTimeout(id); });
+    state.demoTimers = [];
+  }
+
+  function addDemoArc(coords, hex, holdMs) {
+    if (!state.map || !coords || coords.length < 2) return;
+    var route = {
+      coords: coords,
+      hex: hex,
+      rgb: hexRgb(hex),
+      born: performance.now(),
+      pulsed: -1,
+      key: 'demo-' + Math.random()
+    };
+    buildArcGeometry(route);
+    state.routes.push(route);
+    var prevArcs = state.prefs.arcsEnabled;
+    state.prefs.arcsEnabled = true;
+    startAnimation();
+    if (!prevArcs) {
+      state.demoTimers.push(setTimeout(function () { state.prefs.arcsEnabled = prevArcs; }, holdMs || 5000));
+    }
+  }
+
+  function findDemoPoint(keyword, fallbackName, fallbackCoord, fallbackElev) {
+    var hit = null;
+    state.nodes.forEach(function (n) {
+      if (hit) return;
+      var c = coordinates(n);
+      if (!c) return;
+      if (String(n.name || '').toLowerCase().indexOf(keyword) !== -1) {
+        hit = { name: n.name, coord: c, elev: cachedNodeElev(nodeKey(n), c) || fallbackElev };
+      }
     });
+    return hit || { name: fallbackName, coord: fallbackCoord, elev: fallbackElev };
+  }
+
+  function setDemoStory(html, cls) {
+    if (!state.demoCard) return;
+    var el = state.demoCard.querySelector('[data-cs3d-demo-story]');
+    if (!el) return;
+    el.className = 'cs3d-demo-story' + (cls ? (' ' + cls) : '');
+    el.innerHTML = html;
+  }
+
+  function updateDemoButtons() {
+    if (state.dock) {
+      var btn = state.dock.querySelector('[data-cs3d-demo]');
+      if (btn) {
+        btn.classList.toggle('cs3d-btn-primary', state.demoActive);
+        btn.textContent = state.demoActive ? 'Demo: AN' : 'Mesh Demo';
+      }
+    }
+    if (state.demoCard) {
+      state.demoCard.classList.toggle('visible', state.demoActive);
+      state.demoCard.querySelectorAll('[data-cs3d-demo-mode]').forEach(function (b) {
+        b.classList.toggle('active', b.getAttribute('data-cs3d-demo-mode') === state.demoMode);
+      });
+    }
+  }
+
+  function stopDemo() {
+    clearDemoTimers();
+    state.demoActive = false;
+    state.demoBeams = [];
+    markWorldDirty();
+    updateDemoButtons();
+  }
+
+  function runDemoScenario(mode) {
+    if (!state.map) return;
+    clearDemoTimers();
+    stopTour();
+    stopOrbit();
+    if (state.flight && state.flight.active) stopFlight();
+    clearReach();
+    clearLos();
+
+    state.demoActive = true;
+    state.demoMode = mode || state.demoMode || '1hop';
+    state.demoBeams = [];
+    markWorldDirty();
+    updateDemoButtons();
+
+    // Real Carinthian landmarks (auto-matched to live nodes or clean fallbacks)
+    var klagenfurt = { name: 'Klagenfurt (Sender)', coord: [14.305, 46.624], elev: 446 };
+    var poertschach = { name: 'Pörtschach (Ziel)', coord: [14.142, 46.635], elev: 455 };
+    var wolfsberg = { name: 'Wolfsberg (Sender)', coord: [14.843, 46.840], elev: 463 };
+    var villach = { name: 'Villach (Ziel)', coord: [13.846, 46.611], elev: 501 };
+    var spittal = { name: 'Spittal (Ziel)', coord: [13.495, 46.798], elev: 560 };
+
+    var koralpe = findDemoPoint('koralpe', 'AT-WO-Koralpe', [14.968, 46.796], 2070);
+    var gerlitzen = findDemoPoint('gerlitzen', 'AT-VI-Gerlitzen', [13.914, 46.693], 1909);
+    var dobratsch = findDemoPoint('dobratsch', 'AT-VI-Dobratsch', [13.671, 46.603], 2166);
+    var magdalensberg = findDemoPoint('magdalensberg', 'AT-K-Magdalensberg', [14.427, 46.727], 1059);
+
+    function schedule(ms, fn) {
+      state.demoTimers.push(setTimeout(function () { if (state.demoActive) fn(); }, ms));
+    }
+
+    if (state.demoMode === '0hop') {
+      glideTo(14.22, 46.63, 11.4, 68, -15, 1600, function () { startOrbit(); }, false);
+      setDemoStory('<strong>0 Hops (Direktverbindung):</strong> Sender und Empfänger im selben Tal haben freie Sicht – kein Repeater nötig.');
+      schedule(1200, function () {
+        state.demoBeams = [{ a: klagenfurt.coord, b: poertschach.coord, elevA: klagenfurt.elev, elevB: poertschach.elev, colorRgb: [0.13, 0.94, 0.45, 0.95], widthMul: 1.3 }];
+        markWorldDirty();
+        addPulse(klagenfurt.coord, '#22c55e');
+        addDemoArc([klagenfurt.coord, poertschach.coord], '#22c55e');
+        setDemoStory('📡 <strong>Nachricht gesendet</strong> (869,618 MHz LoRa) → fliegt direkt über den Wörthersee zum Ziel!', 'ok');
+      });
+      schedule(2600, function () {
+        addPulse(poertschach.coord, '#22c55e');
+        addDemoArc([poertschach.coord, klagenfurt.coord], '#38bdf8');
+        setDemoStory('✅ <strong>Empfangen & ACK zurück!</strong> Direkte Reichweite ohne Umweg.', 'ok');
+      });
+    } else if (state.demoMode === '1hop') {
+      glideTo(14.62, 46.74, 10.6, 70, -25, 1800, function () { startOrbit(); }, false);
+      setDemoStory('<strong>1 Hop über Berg-Repeater:</strong> Wolfsberg will nach Klagenfurt funken – dazwischen liegt die Saualpe!');
+      schedule(1300, function () {
+        state.demoBeams = [{ a: wolfsberg.coord, b: klagenfurt.coord, elevA: wolfsberg.elev, elevB: klagenfurt.elev, colorRgb: [0.98, 0.22, 0.22, 0.92], widthMul: 1.2 }];
+        markWorldDirty();
+        addPulse(wolfsberg.coord, '#ef4444');
+        setDemoStory('❌ <strong>Direktstrahl blockiert!</strong> Funkwellen auf 869 MHz kommen nicht durch den Berg.', 'blocked');
+      });
+      schedule(3400, function () {
+        state.demoBeams = [
+          { a: wolfsberg.coord, b: koralpe.coord, elevA: wolfsberg.elev, elevB: koralpe.elev, colorRgb: [0.13, 0.83, 0.93, 0.95], widthMul: 1.35 }
+        ];
+        markWorldDirty();
+        addDemoArc([wolfsberg.coord, koralpe.coord], '#22d3ee');
+        setDemoStory('📡 <strong>Hop 1:</strong> Das Paket fliegt hoch zum Gipfel-Repeater <strong>' + escHtml(koralpe.name) + '</strong> (~2.070 m)…');
+      });
+      schedule(5000, function () {
+        addPulse(koralpe.coord, '#22d3ee');
+        state.demoBeams.push({ a: koralpe.coord, b: klagenfurt.coord, elevA: koralpe.elev, elevB: klagenfurt.elev, colorRgb: [0.13, 0.94, 0.45, 0.95], widthMul: 1.35 });
+        markWorldDirty();
+        addDemoArc([koralpe.coord, klagenfurt.coord], '#22c55e');
+        setDemoStory('✅ <strong>Repeater leitet weiter!</strong> Von der Koralpe aus besteht freie Sicht hinunter nach Klagenfurt.', 'ok');
+      });
+      schedule(6400, function () {
+        addPulse(klagenfurt.coord, '#22c55e');
+      });
+    } else if (state.demoMode === 'multihop') {
+      glideTo(14.20, 46.72, 9.7, 68, -12, 1800, function () { startOrbit(); }, false);
+      setDemoStory('<strong>Multi-Hop quer durch Kärnten:</strong> Von Wolfsberg im Osten bis Spittal im Westen – über 3 Berg-Repeater!');
+      var chain = [wolfsberg, koralpe, gerlitzen, dobratsch, spittal];
+      var colors = ['#22d3ee', '#38bdf8', '#a855f7', '#22c55e'];
+      chain.slice(0, -1).forEach(function (from, idx) {
+        var to = chain[idx + 1];
+        schedule(1300 + idx * 1700, function () {
+          state.demoBeams.push({
+            a: from.coord, b: to.coord,
+            elevA: from.elev, elevB: to.elev,
+            colorRgb: hexRgb(colors[idx]).concat([0.95]),
+            widthMul: 1.3
+          });
+          markWorldDirty();
+          addPulse(from.coord, colors[idx]);
+          addDemoArc([from.coord, to.coord], colors[idx]);
+          if (idx < chain.length - 2) {
+            setDemoStory('📡 <strong>Hop ' + (idx + 1) + '/' + (chain.length - 2) + ':</strong> ' + escHtml(from.name) + ' → <strong>' + escHtml(to.name) + '</strong>');
+          } else {
+            setDemoStory('✅ <strong>Ziel erreicht (' + (chain.length - 2) + ' Hops)!</strong> Über 115 km quer durch Kärnten – komplett ohne Internet oder Mobilfunk.', 'ok');
+          }
+        });
+      });
+      schedule(1300 + (chain.length - 1) * 1700, function () { addPulse(spittal.coord, '#22c55e'); });
+    } else if (state.demoMode === 'flood') {
+      glideTo(14.22, 46.69, 9.9, 68, -10, 1800, function () { startOrbit(); }, false);
+      setDemoStory('<strong>Flood vs. Direct-Route:</strong> So lernt MeshCore automatisch den besten Weg ohne Funk-Spam!');
+      schedule(1300, function () {
+        var hubs = [koralpe, magdalensberg, gerlitzen, dobratsch];
+        state.demoBeams = hubs.map(function (h) {
+          return { a: wolfsberg.coord, b: h.coord, elevA: wolfsberg.elev, elevB: h.elev, colorRgb: [0.96, 0.62, 0.04, 0.78], widthMul: 1.0 };
+        });
+        markWorldDirty();
+        addPulse(wolfsberg.coord, '#f59e0b');
+        hubs.forEach(function (h) { addDemoArc([wolfsberg.coord, h.coord], '#f59e0b'); });
+        setDemoStory('🌊 <strong>1. Flood (Pfadsuche):</strong> Die erste Nachricht breitet sich an alle erreichbaren Gipfel aus, bis Villach sie hört…');
+      });
+      schedule(3200, function () {
+        addPulse(gerlitzen.coord, '#f59e0b');
+        addDemoArc([gerlitzen.coord, villach.coord], '#f59e0b');
+      });
+      schedule(4600, function () {
+        addPulse(villach.coord, '#22c55e');
+        state.demoBeams = [
+          { a: villach.coord, b: gerlitzen.coord, elevA: villach.elev, elevB: gerlitzen.elev, colorRgb: [0.13, 0.94, 0.45, 0.98], widthMul: 1.45 },
+          { a: gerlitzen.coord, b: wolfsberg.coord, elevA: gerlitzen.elev, elevB: wolfsberg.elev, colorRgb: [0.13, 0.94, 0.45, 0.98], widthMul: 1.45 }
+        ];
+        markWorldDirty();
+        addDemoArc([villach.coord, gerlitzen.coord, wolfsberg.coord], '#22c55e');
+        setDemoStory('⚡ <strong>2. Direct-Route gelernt!</strong> Antwort & alle weiteren Nachrichten fliegen nur noch über diesen direkten Pfad – kein unnötiges Flooden!', 'ok');
+      });
+    }
   }
 
   function bindNodeInteractions() {
@@ -2196,6 +2430,35 @@
     parent.appendChild(tourHud);
     state.tourHud = tourHud;
 
+    var demoCard = document.createElement('div');
+    demoCard.className = 'cs3d-demo-card';
+    demoCard.innerHTML =
+      '<div class="cs3d-demo-head">' +
+        '<span>📡 Wie funktioniert MeshCore?</span>' +
+        '<button type="button" class="cs3d-icon-btn" data-cs3d-demo-close>×</button>' +
+      '</div>' +
+      '<div class="cs3d-demo-tabs">' +
+        '<button type="button" data-cs3d-demo-mode="0hop">Direkt</button>' +
+        '<button type="button" data-cs3d-demo-mode="1hop">1 Hop</button>' +
+        '<button type="button" data-cs3d-demo-mode="multihop">Multi-Hop</button>' +
+        '<button type="button" data-cs3d-demo-mode="flood">Flood/Dir</button>' +
+      '</div>' +
+      '<div class="cs3d-demo-story" data-cs3d-demo-story>Wähle ein Szenario oben…</div>' +
+      '<div class="cs3d-demo-foot">' +
+        '<button type="button" class="cs3d-btn" data-cs3d-demo-replay>↻ Nochmal abspielen</button>' +
+      '</div>';
+    demoCard.querySelector('[data-cs3d-demo-close]').addEventListener('click', stopDemo);
+    demoCard.querySelector('[data-cs3d-demo-replay]').addEventListener('click', function () {
+      runDemoScenario(state.demoMode);
+    });
+    demoCard.querySelectorAll('[data-cs3d-demo-mode]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        runDemoScenario(btn.getAttribute('data-cs3d-demo-mode'));
+      });
+    });
+    parent.appendChild(demoCard);
+    state.demoCard = demoCard;
+
     var pad = document.createElement('div');
     pad.className = 'cs3d-flight-pad' + (state.page === 'live' ? ' cs3d-pad-live' : '');
     pad.innerHTML =
@@ -2216,6 +2479,23 @@
     });
     parent.appendChild(pad);
     state.flightPad = pad;
+  }
+
+  function updateSchemaStats() {
+    if (!state.dock) return;
+    var el = state.dock.querySelector('[data-cs3d-schema-stats]');
+    if (!el) return;
+    if (!state.prefs.schemaCheck) {
+      el.classList.remove('visible');
+      return;
+    }
+    var ok = 0, bad = 0;
+    state.nodes.forEach(function (n) {
+      if (String(n.role || '').toLowerCase() !== 'repeater') return;
+      if (isSchemaCompliant(n.name)) ok++; else bad++;
+    });
+    el.classList.add('visible');
+    el.innerHTML = 'Grün = konform (<strong>' + ok + '</strong>) · Pink = abweichend (<strong>' + bad + '</strong>)';
   }
 
   function buildDock(parent) {
@@ -2244,6 +2524,9 @@
           '<button type="button" class="cs3d-btn cs3d-btn-accent" data-cs3d-fly>Papierflieger</button>' +
           '<button type="button" class="cs3d-btn" data-cs3d-tour>Tour</button>' +
           '<button type="button" class="cs3d-btn" data-cs3d-orbit>Orbit</button>' +
+        '</div>' +
+        '<div class="cs3d-actions">' +
+          '<button type="button" class="cs3d-btn" data-cs3d-demo>Mesh Demo</button>' +
         '</div>' +
         '<div class="cs3d-row">' +
           '<div class="cs3d-label"><span>Karte</span></div>' +
@@ -2287,6 +2570,8 @@
               '<input type="range" class="cs3d-slider" data-cs3d-ex min="1.0" max="2.5" step="0.05" value="' + state.prefs.exaggeration + '">' +
             '</div>' +
             '<label class="cs3d-toggle-row"><span>Node-Namen anzeigen</span><input type="checkbox" data-cs3d-labels ' + (state.prefs.labelsEnabled ? 'checked' : '') + '></label>' +
+            '<label class="cs3d-toggle-row"><span>Namensschema prüfen (AT-XX)</span><input type="checkbox" data-cs3d-schema ' + (state.prefs.schemaCheck ? 'checked' : '') + '></label>' +
+            '<div class="cs3d-schema-stats" data-cs3d-schema-stats></div>' +
             '<button type="button" class="cs3d-btn" data-cs3d-precache>Kärnten-Kacheln cachen (~25 MB)</button>' +
           '</div>' +
         '</details>' +
@@ -2339,6 +2624,15 @@
       savePrefs();
       applyLabelsVisibility();
     });
+    var schemaChk = dock.querySelector('[data-cs3d-schema]');
+    if (schemaChk) {
+      schemaChk.addEventListener('change', function (e) {
+        state.prefs.schemaCheck = Boolean(e.target.checked);
+        savePrefs();
+        updateSchemaStats();
+        updateSource();
+      });
+    }
     var arcsChk = dock.querySelector('[data-cs3d-arcs]');
     if (arcsChk) {
       arcsChk.addEventListener('change', function (e) {
@@ -2366,6 +2660,10 @@
     dock.querySelector('[data-cs3d-orbit]').addEventListener('click', function () {
       if (state.orbitActive) stopOrbit();
       else startOrbit();
+    });
+    dock.querySelector('[data-cs3d-demo]').addEventListener('click', function () {
+      if (state.demoActive) stopDemo();
+      else runDemoScenario('1hop');
     });
     dock.querySelector('[data-cs3d-reset]').addEventListener('click', function () {
       stopGlide();
@@ -2426,6 +2724,8 @@
     updateOrbitButton();
     updateTourButton();
     updateFlightButton();
+    updateDemoButtons();
+    updateSchemaStats();
     updateReachBox();
     updateLosBox();
   }
@@ -2577,6 +2877,7 @@
     state.elevCache.clear();
     if (state.wasdRaf) { cancelAnimationFrame(state.wasdRaf); state.wasdRaf = null; }
     stopFlight();
+    stopDemo();
     stopTour();
     stopOrbit();
     if (state.refresh) clearInterval(state.refresh);
@@ -2601,7 +2902,7 @@
     state.active = false;
     state.isFlying = false;
     state.terrainEnabled = false;
-    state.page = state.host = state.stage = state.overlay = state.dock = state.flightHud = state.flightPad = state.tourHud = state.loaderEl = state.topbarEl = state.map = state.refresh = null;
+    state.page = state.host = state.stage = state.overlay = state.dock = state.flightHud = state.flightPad = state.tourHud = state.demoCard = state.loaderEl = state.topbarEl = state.map = state.refresh = null;
     ensurePicker();
   }
 
