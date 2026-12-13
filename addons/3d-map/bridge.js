@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-13.4';
+  var BRIDGE_VERSION = '2026-12-13.5';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -177,9 +177,11 @@
     losStart: null,
     losResult: null,
     reachData: null,
+    returnHash: '#/live',
     orbitActive: false,
     orbitRaf: null,
     orbitLastTs: 0,
+    orbitTarget: null, // { lng, lat, alt, radius, height, angle } for true 3D FreeCamera orbit
     tourActive: false,
     tourTimer: null,
     tourIdx: 0,
@@ -215,12 +217,37 @@
   }
 
   function currentPage() {
-    var route = (location.hash || '').replace(/^#\/?/, '').split('?')[0].split('/')[0];
-    return route === 'map' || route === 'live' ? route : null;
+    var route = (location.hash || '').replace(/^#\/?/, '').split('?')[0].split('/')[0].toLowerCase();
+    return route === 'map' || route === 'live' || route === '3d' ? route : null;
   }
 
   function hostFor(page) {
+    if (page === '3d') return document.body;
     return document.getElementById(page === 'live' ? 'liveMap' : 'leaflet-map');
+  }
+
+  function open3dRoute() {
+    var h = location.hash || '#/live';
+    if (h.toLowerCase().indexOf('#/3d') !== 0) state.returnHash = h;
+    location.hash = '#/3d';
+  }
+
+  function ensureNavbarLink() {
+    var nav = document.querySelector('nav, header .nav, .navbar, #nav, .top-nav');
+    if (!nav) {
+      var mapLink = document.querySelector('a[href="#/live"], a[href="#/map"]');
+      if (mapLink && mapLink.parentElement) nav = mapLink.parentElement;
+    }
+    if (!nav || nav.querySelector('[data-cs3d-nav]')) return;
+    var ref = nav.querySelector('a[href="#/live"]') || nav.querySelector('a[href="#/map"]') || nav.querySelector('a');
+    var a = document.createElement('a');
+    a.href = '#/3d';
+    a.textContent = '3D';
+    a.title = '3D-Geländekarte (Vollbild)';
+    a.setAttribute('data-cs3d-nav', '1');
+    if (ref && ref.className) a.className = ref.className.replace(/\bactive\b/g, '').trim();
+    if (ref && ref.nextSibling) nav.insertBefore(a, ref.nextSibling);
+    else nav.appendChild(a);
   }
 
   function savedView(page) {
@@ -261,7 +288,7 @@
       event.preventDefault();
       event.stopPropagation();
       if (state.active) deactivate();
-      else activate(currentPage());
+      else open3dRoute();
     });
     picker.appendChild(button);
     picker.addEventListener('change', function (event) {
@@ -282,7 +309,7 @@
         e.preventDefault();
         e.stopPropagation();
         if (state.active) deactivate();
-        else activate(currentPage());
+        else open3dRoute();
       });
       parent.appendChild(btn);
     }
@@ -294,8 +321,9 @@
   }
 
   function ensurePicker() {
+    ensureNavbarLink();
     var page = currentPage();
-    if (!page) return;
+    if (!page || page === '3d') return;
     var host = hostFor(page);
     if (!host) return;
     addPickerButton(host);
@@ -1363,9 +1391,24 @@
   }
 
   // ---- 360° Orbit & Carinthia Summit Tour --------------------------------
+  function setFreeCamOrbit(tLng, tLat, tAlt, radiusM, heightM, angleDeg) {
+    if (!state.map || !state.maplibregl || typeof state.map.getFreeCameraOptions !== 'function') return false;
+    var MC = state.maplibregl.MercatorCoordinate;
+    var rad = angleDeg * Math.PI / 180;
+    var camLat = tLat - (radiusM * Math.cos(rad)) / 111320;
+    var camLng = tLng - (radiusM * Math.sin(rad)) / (111320 * Math.max(0.2, Math.cos(tLat * Math.PI / 180)));
+    var camAlt = tAlt + heightM;
+    var cam = state.map.getFreeCameraOptions();
+    cam.position = MC.fromLngLat([camLng, camLat], camAlt);
+    cam.lookAtPoint([tLng, tLat], tAlt);
+    state.map.setFreeCameraOptions(cam);
+    return true;
+  }
+
   function stopOrbit() {
     if (!state.orbitActive && !state.orbitRaf) return;
     state.orbitActive = false;
+    state.orbitTarget = null;
     if (state.orbitRaf) { cancelAnimationFrame(state.orbitRaf); state.orbitRaf = null; }
     updateOrbitButton();
   }
@@ -1374,18 +1417,27 @@
     state.orbitRaf = null;
     if (!state.orbitActive || !state.map || document.hidden) return;
     if (!state.orbitLastTs) state.orbitLastTs = ts;
-    var dt = Math.min(0.1, (ts - state.orbitLastTs) / 1000);
+    var dt = Math.min(0.08, (ts - state.orbitLastTs) / 1000);
     state.orbitLastTs = ts;
-    state.map.setBearing(state.map.getBearing() + ORBIT_DEG_PER_SEC * dt);
+    if (state.orbitTarget) {
+      state.orbitTarget.angle = (state.orbitTarget.angle + ORBIT_DEG_PER_SEC * dt) % 360;
+      setFreeCamOrbit(
+        state.orbitTarget.lng, state.orbitTarget.lat, state.orbitTarget.alt,
+        state.orbitTarget.radius, state.orbitTarget.height, state.orbitTarget.angle
+      );
+    } else {
+      state.map.setBearing(state.map.getBearing() + ORBIT_DEG_PER_SEC * dt);
+    }
     state.orbitRaf = requestAnimationFrame(orbitStep);
   }
 
-  function startOrbit() {
+  function startOrbit(targetOpt, startTs) {
     if (!state.map) return;
     if (state.flight && state.flight.active) stopFlight();
     state.orbitActive = true;
-    state.orbitLastTs = 0;
-    if (state.map.getPitch() < 55) state.map.easeTo({ pitch: 72, duration: 450 });
+    state.orbitTarget = targetOpt || null;
+    state.orbitLastTs = startTs || 0;
+    if (!state.orbitTarget && state.map.getPitch() < 55) state.map.easeTo({ pitch: 72, duration: 450 });
     if (!state.orbitRaf) state.orbitRaf = requestAnimationFrame(orbitStep);
     updateOrbitButton();
   }
@@ -1755,7 +1807,7 @@
     if (typeof window.onWS !== 'function') return;
     state.wsHandler = function (message) {
       if (!message || message.type !== 'packet') return;
-      if (state.page === 'live' && state.map) {
+      if ((state.page === 'live' || state.page === '3d') && state.map) {
         try { addRoute(message.data); } catch (_) {}
       }
       var adverts = [];
@@ -1820,66 +1872,105 @@
     if (state.glideRaf) { cancelAnimationFrame(state.glideRaf); state.glideRaf = null; }
   }
 
-  // Deterministic 60 FPS RAF aerial arc glide with continuous rotation (zero bumps over mountains!)
-  function glideTo(targetLng, targetLat, targetZoom, targetPitch, targetBearing, durationMs, onDone, keepRotating) {
-    if (!state.map) return;
+  // True 3D FreeCamera helicopter glide (decoupled from valleys underneath -> ZERO terrain bumps & seamless orbit handoff!)
+  function glideTo3D(endLng, endLat, endElevRaw, radiusM, heightM, durationMs, onDone, keepRotating) {
+    if (!state.map || !state.maplibregl) return;
     stopGlide();
     var myToken = state.flyToken;
     state.isFlying = true;
 
-    var startC = state.map.getCenter();
-    var startLng = startC.lng, startLat = startC.lat;
-    var startZoom = state.map.getZoom();
-    var startPitch = state.map.getPitch();
-    var startBearing = state.map.getBearing();
-    var dBearing = ((targetBearing - startBearing + 540) % 360) - 180;
+    var MC = state.maplibregl.MercatorCoordinate;
+    var ex = currentEx();
+    var endTgtAlt = Math.max(0, endElevRaw || 0) * ex;
+
+    // Extract current 3D camera position & look-at target cleanly
+    var startCam = state.map.getFreeCameraOptions();
+    var startCamLngLat = startCam.position.toLngLat();
+    var startCamAlt = startCam.position.toAltitude();
+    var startCenter = state.map.getCenter();
+    var startTgtLng = state.orbitTarget ? state.orbitTarget.lng : startCenter.lng;
+    var startTgtLat = state.orbitTarget ? state.orbitTarget.lat : startCenter.lat;
+    var startTgtAlt = state.orbitTarget ? state.orbitTarget.alt : (groundElevation([startCenter.lng, startCenter.lat]) * ex);
+    var startAngle = state.orbitTarget ? state.orbitTarget.angle : state.map.getBearing();
+
+    var distKm = haversine([startTgtLng, startTgtLat], [endLng, endLat]) / 1000;
+    // High true-3D aerial arc clearance over the Alps (never touches ridges!)
+    var peakClearance = Math.max(startCamAlt, endTgtAlt + heightM) + Math.min(3400, Math.max(1200, distKm * 65)) * ex;
+    var arcLiftM = Math.max(800, peakClearance - (startCamAlt + endTgtAlt + heightM) * 0.5);
     var startTs = 0;
-    var distKm = haversine([startLng, startLat], [targetLng, targetLat]) / 1000;
-    // High parabolic aerial arc so the camera glides cleanly above mountain ridges without bumping!
-    var zoomDip = Math.min(2.1, Math.max(0.85, distKm / 20));
-    var pitchDip = Math.min(16, Math.max(6, distKm * 0.35));
 
     function step(ts) {
       state.glideRaf = null;
       if (myToken !== state.flyToken || !state.active || !state.map) return;
       if (!startTs) startTs = ts;
       var elapsedMs = ts - startTs;
-      var rawT = Math.min(1, elapsedMs / Math.max(200, durationMs));
-      // Smooth cubic ease-in-out
-      var e = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+      var rawT = Math.min(1, elapsedMs / Math.max(300, durationMs));
+      // Ultra-smooth quintic ease-in-out (zero jerk at start and end!)
+      var e = rawT < 0.5
+        ? 16 * rawT * rawT * rawT * rawT * rawT
+        : 1 - Math.pow(-2 * rawT + 2, 5) / 2;
       var arc = Math.sin(Math.PI * rawT);
 
-      var curLng = startLng + (targetLng - startLng) * e;
-      var curLat = startLat + (targetLat - startLat) * e;
-      var curZoom = startZoom + (targetZoom - startZoom) * e - zoomDip * arc;
-      var curPitch = startPitch + (targetPitch - startPitch) * e - pitchDip * arc;
-      var curBearing = keepRotating
-        ? (startBearing + ORBIT_DEG_PER_SEC * (elapsedMs / 1000))
-        : (startBearing + dBearing * e);
+      var curAngle = keepRotating
+        ? (startAngle + ORBIT_DEG_PER_SEC * (elapsedMs / 1000))
+        : startAngle;
 
-      state.map.jumpTo({
-        center: [curLng, curLat],
-        zoom: curZoom,
-        pitch: curPitch,
-        bearing: curBearing
-      });
+      // Exact destination camera coordinates at curAngle so frame rawT=1 matches orbitStep bit-for-bit!
+      var rad = curAngle * Math.PI / 180;
+      var destCamLat = endLat - (radiusM * Math.cos(rad)) / 111320;
+      var destCamLng = endLng - (radiusM * Math.sin(rad)) / (111320 * Math.max(0.2, Math.cos(endLat * Math.PI / 180)));
+      var destCamAlt = endTgtAlt + heightM;
+
+      var curCamLng = startCamLngLat.lng + (destCamLng - startCamLngLat.lng) * e;
+      var curCamLat = startCamLngLat.lat + (destCamLat - startCamLngLat.lat) * e;
+      var curCamAlt = startCamAlt + (destCamAlt - startCamAlt) * e + arcLiftM * arc;
+
+      var curTgtLng = startTgtLng + (endLng - startTgtLng) * e;
+      var curTgtLat = startTgtLat + (endLat - startTgtLat) * e;
+      var curTgtAlt = startTgtAlt + (endTgtAlt - startTgtAlt) * e;
+
+      var cam = state.map.getFreeCameraOptions();
+      cam.position = MC.fromLngLat([curCamLng, curCamLat], curCamAlt);
+      cam.lookAtPoint([curTgtLng, curTgtLat], curTgtAlt);
+      state.map.setFreeCameraOptions(cam);
 
       if (rawT < 1) {
         state.glideRaf = requestAnimationFrame(step);
       } else {
         state.isFlying = false;
-        if (typeof onDone === 'function') onDone();
+        var handoffTarget = {
+          lng: endLng, lat: endLat, alt: endTgtAlt,
+          radius: radiusM, height: heightM, angle: curAngle % 360
+        };
+        if (typeof onDone === 'function') onDone(handoffTarget, ts);
       }
     }
 
     state.glideRaf = requestAnimationFrame(step);
   }
 
+  // Fallback wrapper used by MeshCore Demo overview angles
+  function glideTo(targetLng, targetLat, targetZoom, targetPitch, targetBearing, durationMs, onDone, keepRotating) {
+    var elev = groundElevation([targetLng, targetLat]);
+    // Approximate orbit radius & height from zoom & pitch
+    var radiusM = Math.max(3200, Math.min(28000, Math.pow(2, 14.5 - targetZoom) * 1400));
+    var pitchRad = Math.max(35, Math.min(78, targetPitch)) * Math.PI / 180;
+    var heightM = radiusM / Math.tan(pitchRad);
+    glideTo3D(targetLng, targetLat, elev, radiusM, heightM, durationMs, function (handoffTarget, ts) {
+      if (typeof onDone === 'function') onDone(handoffTarget, ts);
+    }, keepRotating);
+  }
+
   function flyToNode(node, fromTour, onArrived) {
     var coord = coordinates(node);
     if (!coord || !state.map) return;
     if (!fromTour) stopTour();
-    stopOrbit();
+    // Preserve current orbitTarget briefly so glideTo3D reads its exact angle/target seamlessly, then clear RAF
+    var prevOrbit = state.orbitTarget;
+    if (state.orbitRaf) { cancelAnimationFrame(state.orbitRaf); state.orbitRaf = null; }
+    state.orbitActive = false;
+    state.orbitTarget = prevOrbit;
+    updateOrbitButton();
     if (state.flight && state.flight.active) stopFlight();
 
     var key = nodeKey(node);
@@ -1893,16 +1984,21 @@
     var cur = state.map.getCenter();
     var distKm = haversine([cur.lng, cur.lat], coord) / 1000;
     var duration = fromTour
-      ? Math.max(2800, Math.min(4800, Math.round(2200 + distKm * 42)))
-      : Math.max(1600, Math.min(3200, Math.round(1300 + distKm * 30)));
-    var targetZoom = fromTour ? 12.75 : Math.max(Math.min(state.map.getZoom(), 13.4), 12.65);
-    var targetPitch = 74;
+      ? Math.max(3000, Math.min(5200, Math.round(2400 + distKm * 45)))
+      : Math.max(1800, Math.min(3400, Math.round(1400 + distKm * 32)));
 
-    glideTo(coord[0], coord[1], targetZoom, targetPitch, state.map.getBearing(), duration, function () {
+    // Flatter, closer alpine view: 4.0 km radius at +1.15 km height (~74° flat horizon!)
+    var targetElev = cachedNodeElev(key, coord);
+    var radiusM = fromTour ? 4000 : 3600;
+    var heightM = fromTour ? 1150 : 1050;
+
+    glideTo3D(coord[0], coord[1], targetElev, radiusM, heightM, duration, function (handoffTarget, ts) {
       if (!state.active || !state.map) return;
       if (state.flight && state.flight.active) return;
-      refreshElevCache(true);
-      startOrbit();
+      // Start orbit on the EXACT handoff timestamp with identical 3D coordinates (zero hitch!)
+      startOrbit(handoffTarget, ts);
+      // Defer elevation cache refresh so the handoff frame has zero pause
+      setTimeout(function () { if (state.active) refreshElevCache(true); }, 180);
       if (typeof onArrived === 'function') onArrived();
     }, true);
   }
@@ -2501,7 +2597,7 @@
   function buildDock(parent) {
     var dock = document.createElement('div');
     dock.className = 'cs3d-dock' + (state.page === 'live' ? ' cs3d-dock-live' : '') + (state.prefs.collapsed ? ' collapsed' : '');
-    var liveToggleHtml = state.page === 'live'
+    var liveToggleHtml = (state.page === 'live' || state.page === '3d')
       ? '<label class="cs3d-toggle-row"><span>3D Paket-Arcs</span><input type="checkbox" data-cs3d-arcs ' + (state.prefs.arcsEnabled ? 'checked' : '') + '></label>'
       : '';
 
@@ -2734,14 +2830,15 @@
     if (state.active || !page) return;
     var host = hostFor(page);
     if (!host || typeof window.MC_loadMapLibre !== 'function') {
-      console.warn('[corescope-3d] CoreScope MapLibre loader or map container is unavailable');
+      // On direct #/3d page load, CoreScope's lazy MC_loadMapLibre might still be initializing
+      if (page === '3d') setTimeout(observe, 250);
       return;
     }
 
     state.active = true;
     state.page = page;
     state.host = host;
-    host.classList.add('cs3d-active');
+    if (page !== '3d' && host && host.classList) host.classList.add('cs3d-active');
     document.body.classList.add('cs3d-fullscreen');
 
     var stage = document.createElement('div');
@@ -2865,8 +2962,9 @@
     }
   }
 
-  function deactivate() {
+  function deactivate(fromHashChange) {
     if (!state.active) return;
+    var was3dRoute = state.page === '3d';
     persistView();
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
@@ -2894,7 +2992,7 @@
     if (state.map) { try { state.map.remove(); } catch (_) {} }
     if (state.stage) state.stage.remove();
     document.body.classList.remove('cs3d-fullscreen');
-    if (state.host) {
+    if (state.host && state.page !== '3d') {
       state.host.classList.remove('cs3d-active');
       var option = pickerFor(state.host) && pickerFor(state.host).querySelector('.cs3d-option');
       if (option) option.setAttribute('aria-pressed', 'false');
@@ -2903,13 +3001,23 @@
     state.isFlying = false;
     state.terrainEnabled = false;
     state.page = state.host = state.stage = state.overlay = state.dock = state.flightHud = state.flightPad = state.tourHud = state.demoCard = state.loaderEl = state.topbarEl = state.map = state.refresh = null;
+    if (was3dRoute && fromHashChange !== true && currentPage() === '3d') {
+      location.hash = state.returnHash || '#/live';
+    }
     ensurePicker();
   }
 
   function observe() {
+    ensureNavbarLink();
     var page = currentPage();
+    if (page === '3d') {
+      if (!state.active) activate('3d');
+      return;
+    }
     if (page) ensurePicker();
-    if (state.active && (!page || page !== state.page || !document.contains(state.host))) deactivate();
+    if (state.active && (!page || page !== state.page || (state.page !== '3d' && !document.contains(state.host)))) {
+      deactivate(true);
+    }
   }
 
   function scheduleObserve() {
