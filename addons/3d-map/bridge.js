@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-13.5';
+  var BRIDGE_VERSION = '2026-12-13.6';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -2826,12 +2826,37 @@
     updateLosBox();
   }
 
+  var mapLibrePromise = null;
+  function loadMapLibreAny() {
+    if (typeof window.MC_loadMapLibre === 'function') return window.MC_loadMapLibre();
+    if (window.maplibregl) return Promise.resolve(window.maplibregl);
+    if (mapLibrePromise) return mapLibrePromise;
+    mapLibrePromise = new Promise(function (resolve, reject) {
+      if (!document.querySelector('link[data-cs3d-ml-css]')) {
+        var lnk = document.createElement('link');
+        lnk.rel = 'stylesheet';
+        lnk.href = 'https://unpkg.com/maplibre-gl@5.2.0/dist/maplibre-gl.css';
+        lnk.setAttribute('data-cs3d-ml-css', '1');
+        document.head.appendChild(lnk);
+      }
+      var sc = document.createElement('script');
+      sc.src = 'https://unpkg.com/maplibre-gl@5.2.0/dist/maplibre-gl.js';
+      sc.async = true;
+      sc.onload = function () {
+        if (window.maplibregl) resolve(window.maplibregl);
+        else reject(new Error('maplibregl global missing'));
+      };
+      sc.onerror = function () { reject(new Error('Failed to load maplibre-gl from CDN')); };
+      document.head.appendChild(sc);
+    });
+    return mapLibrePromise;
+  }
+
   async function activate(page) {
     if (state.active || !page) return;
     var host = hostFor(page);
-    if (!host || typeof window.MC_loadMapLibre !== 'function') {
-      // On direct #/3d page load, CoreScope's lazy MC_loadMapLibre might still be initializing
-      if (page === '3d') setTimeout(observe, 250);
+    if (!host) {
+      if (page === '3d') setTimeout(observe, 200);
       return;
     }
 
@@ -2880,7 +2905,7 @@
 
     try {
       setLoaderProgress(12, 'Lade 3D-Engine…');
-      var maplibregl = await window.MC_loadMapLibre();
+      var maplibregl = await loadMapLibreAny();
       if (!state.active || overlay !== state.overlay) return;
       state.maplibregl = maplibregl;
 
