@@ -13,7 +13,8 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-13.1';
+  var BRIDGE_VERSION = '2026-12-13.2';
+  var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
   var REFRESH_MS = 45000;
@@ -141,6 +142,8 @@
     flightHud: null,
     flightPad: null,
     tourHud: null,
+    loaderEl: null,
+    topbarEl: null,
     map: null,
     popup: null,
     nodes: new Map(),
@@ -149,6 +152,7 @@
     elevRefreshTimer: null,
     focusedKey: null,
     flyToken: 0,
+    isFlying: false,
     refresh: null,
     wsHandler: null,
     resizeObserver: null,
@@ -353,78 +357,130 @@
     return raw != null ? raw : 0;
   }
 
-  function classifyReachLink(lk) {
-    var elevA = rawGroundElevation(lk.a);
-    var elevB = rawGroundElevation(lk.b);
-    if (elevA != null && (elevA !== 0 || lk.elevA === 0)) lk.elevA = elevA;
-    if (elevB != null && (elevB !== 0 || lk.elevB === 0)) lk.elevB = elevB;
-
-    var samples = 12;
-    var effR = EARTH_R * (4 / 3);
-    var startH = lk.elevA + 18;
-    var endH = lk.elevB + 18;
-    var maxRidgeM = Math.max(startH, endH);
-    var obstructed = false;
-    var validSamples = 0;
-
-    for (var i = 1; i < samples; i++) {
-      var t = i / samples;
-      var lng = lk.a[0] + (lk.b[0] - lk.a[0]) * t;
-      var lat = lk.a[1] + (lk.b[1] - lk.a[1]) * t;
-      var terr = rawGroundElevation([lng, lat]);
-      if (terr == null) continue;
-      validSamples++;
-      if (terr > maxRidgeM) maxRidgeM = terr;
-      var d1 = lk.distM * t, d2 = lk.distM * (1 - t);
-      var bulge = (d1 * d2) / (2 * effR);
-      var rayH = startH + (endH - startH) * t;
-      if (terr + bulge > rayH + 15) obstructed = true;
-    }
-    if (validSamples >= 3) {
-      lk.maxRidgeM = maxRidgeM;
-      lk.obstructed = obstructed;
-      lk.sampled = true;
-    }
+  function markWorldDirty() {
+    state.worldDirty = true;
+    if (state.map) state.map.triggerRepaint();
   }
 
-  function refreshElevCache() {
-    if (!state.map || !state.active) return;
+  function updateReachElevations() {
+    if (!state.reachData || !state.reachData.links3d) return false;
     var changed = false;
+    state.reachData.links3d.forEach(function (lk) {
+      var eA = rawGroundElevation(lk.a);
+      var eB = rawGroundElevation(lk.b);
+      if (eA != null && (eA !== 0 || lk.elevA === 0) && Math.abs(eA - lk.elevA) > 2) {
+        lk.elevA = eA;
+        changed = true;
+      }
+      if (eB != null && (eB !== 0 || lk.elevB === 0) && Math.abs(eB - lk.elevB) > 2) {
+        lk.elevB = eB;
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
+  // Lightweight elevation cache refresh: ONLY viewport nodes + Reach endpoints, NEVER during fly/orbit!
+  function refreshElevCache(force) {
+    if (!state.map || !state.active) return;
+    if (!force && (state.isFlying || (state.flight && state.flight.active))) return;
+    var bounds = state.map.getBounds();
+    var pad = 0.2;
+    var minLng = bounds.getWest() - pad, maxLng = bounds.getEast() + pad;
+    var minLat = bounds.getSouth() - pad, maxLat = bounds.getNorth() + pad;
+    var changed = false;
+    var checked = 0;
+
     state.nodes.forEach(function (node, key) {
+      if (checked >= 220) return;
       var c = coordinates(node);
-      if (!c) return;
+      if (!c || c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat) return;
+      checked++;
       var raw = rawGroundElevation(c);
       if (raw != null && (raw !== 0 || !state.elevCache.has(key))) {
         var prev = state.elevCache.get(key);
-        if (prev == null || Math.abs(prev - raw) > 1.5) {
+        if (prev == null || Math.abs(prev - raw) > 2.0) {
           state.elevCache.set(key, raw);
           changed = true;
         }
       }
     });
-    if (state.reachData && state.reachData.links3d) {
-      var direct = 0, reflex = 0;
-      state.reachData.links3d.forEach(function (lk) {
-        classifyReachLink(lk);
-        if (lk.obstructed) reflex++; else direct++;
-      });
-      if (state.reachData.directCount !== direct || state.reachData.reflexCount !== reflex) {
-        state.reachData.directCount = direct;
-        state.reachData.reflexCount = reflex;
-        updateReachBox();
-        changed = true;
-      }
-    }
+    if (updateReachElevations()) changed = true;
     if (state.tourActive) updateTourHud();
-    if (changed && state.map) state.map.triggerRepaint();
+    if (changed) markWorldDirty();
   }
 
   function scheduleElevRefresh(delayMs) {
     if (state.elevRefreshTimer) return;
     state.elevRefreshTimer = setTimeout(function () {
       state.elevRefreshTimer = null;
-      refreshElevCache();
-    }, delayMs || 300);
+      refreshElevCache(false);
+    }, delayMs || 250);
+  }
+
+  // ---- Carinthia Client-Side Tile Preloader (Browser Disk Cache) ---------
+  function lon2tile(lon, z) { return Math.floor((lon + 180) / 360 * Math.pow(2, z)); }
+  function lat2tile(lat, z) {
+    var rad = lat * Math.PI / 180;
+    return Math.floor((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2 * Math.pow(2, z));
+  }
+
+  function buildCarinthiaTileUrls(basemap) {
+    var urls = [];
+    // Carinthia bounding box (46.38..47.12 N, 12.85..15.05 E)
+    var zooms = [9, 10, 11];
+    zooms.forEach(function (z) {
+      var xMin = lon2tile(12.85, z), xMax = lon2tile(15.05, z);
+      var yMin = lat2tile(47.12, z), yMax = lat2tile(46.38, z);
+      for (var x = xMin; x <= xMax; x++) {
+        for (var y = yMin; y <= yMax; y++) {
+          urls.push({ url: '/addons/3d/terrain/' + z + '/' + x + '/' + y + '.png', cors: true });
+          if (basemap === 'satellite') {
+            urls.push({ url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + z + '/' + y + '/' + x, cors: false });
+          } else if (basemap === 'topo') {
+            urls.push({ url: 'https://a.tile.opentopomap.org/' + z + '/' + x + '/' + y + '.png', cors: false });
+          }
+        }
+      }
+    });
+    return urls;
+  }
+
+  function preloadCarinthiaTiles(basemap, onProgress, shouldAbort) {
+    var list = buildCarinthiaTileUrls(basemap);
+    var total = list.length;
+    var done = 0;
+    var idx = 0;
+    var concurrency = 10;
+
+    return new Promise(function (resolve) {
+      if (!total) { resolve(); return; }
+      var active = 0;
+      function next() {
+        if (shouldAbort && shouldAbort()) {
+          if (active === 0) resolve();
+          return;
+        }
+        while (active < concurrency && idx < total) {
+          var item = list[idx++];
+          active++;
+          fetch(item.url, {
+            mode: item.cors ? 'same-origin' : 'no-cors',
+            cache: 'force-cache'
+          }).catch(function () {}).finally(function () {
+            active--;
+            done++;
+            if (onProgress) onProgress(done, total);
+            if (done >= total || (shouldAbort && shouldAbort())) {
+              if (active === 0) resolve();
+            } else {
+              next();
+            }
+          });
+        }
+      }
+      next();
+    });
   }
 
   function haversine(a, b) {
@@ -643,42 +699,39 @@
       this.aPos = gl.getAttribLocation(program, 'a_pos');
       this.aCol = gl.getAttribLocation(program, 'a_col');
       this.uMat = gl.getUniformLocation(program, 'u_matrix');
-      this.buf = gl.createBuffer();
+      this.staticBuf = gl.createBuffer();
+      this.dynBuf = gl.createBuffer();
+      this.staticCount = 0;
+      this.staticOrigin = [0, 0, 0];
+      this.builtZoomBucket = -99;
+      this.builtEx = -1;
       this.vao = typeof gl.createVertexArray === 'function' ? gl.createVertexArray() : null;
+      state.worldDirty = true;
     },
     onRemove: function (map, gl) {
-      if (this.buf) gl.deleteBuffer(this.buf);
+      if (this.staticBuf) gl.deleteBuffer(this.staticBuf);
+      if (this.dynBuf) gl.deleteBuffer(this.dynBuf);
       if (this.vao) gl.deleteVertexArray(this.vao);
       if (this.program) gl.deleteProgram(this.program);
     },
-    render: function (gl, args) {
-      if (!state.map || !state.maplibregl) return;
-      var MC = state.maplibregl.MercatorCoordinate;
+    rebuildStatic: function (gl, MC, zoom, ex) {
       var center = state.map.getCenter();
       var originM = MC.fromLngLat([center.lng, center.lat], 0);
       var origin = [originM.x, originM.y, originM.z];
       var mScale = originM.meterInMercatorCoordinateUnits();
-      var zoom = state.map.getZoom();
-      // Zoom-adaptive tower sizing (crisp up close and unmistakably visible across valleys)
       var scaleFactor = Math.max(0.75, Math.min(4.0, Math.pow(2, 11.4 - zoom) * 0.72));
       var towerH = 145 * scaleFactor * mScale;
       var towerR = 28 * scaleFactor * mScale;
-      var ex = currentEx();
 
       var verts = [];
-      var bounds = state.map.getBounds();
-
-      // 1. 3D Towers & Pins (cached elevations -> 0 terrain queries per frame!)
-      var pad = 0.25;
-      var minLng = bounds.getWest() - pad, maxLng = bounds.getEast() + pad;
-      var minLat = bounds.getSouth() - pad, maxLat = bounds.getNorth() + pad;
+      var maxTowers = isMobileViewport() ? 260 : 520;
       var drawn = 0;
-      var maxTowers = isMobileViewport() ? 220 : 450;
 
+      // 1. 3D Towers & Pins (built once into GPU STATIC_DRAW VBO -> 0 per-frame JS overhead!)
       state.nodes.forEach(function (node) {
         if (drawn >= maxTowers) return;
         var c = coordinates(node);
-        if (!c || c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat) return;
+        if (!c) return;
         var role = String(node.role || 'unknown').toLowerCase();
         if (!matchesRole(role)) return;
         var key = nodeKey(node);
@@ -691,79 +744,64 @@
         drawn++;
       });
 
-      // 2. Airborne 3D Reach Links (Direct LOS = Cyan/Amber taut beam · Obstructed/Reflexion = Violet arch over ridge)
+      // 2. Straight 3D Reach Beams (1 razor-sharp straight segment mast-to-mast!)
       if (state.reachData && state.reachData.links3d) {
-        var reachW = 13 * scaleFactor * mScale;
+        var reachW = 12 * scaleFactor * mScale;
         var mastOffsetM = Math.max(25, 115 * scaleFactor);
         state.reachData.links3d.forEach(function (lk) {
-          var steps = 18;
-          var pts = [];
-          var zA = (lk.elevA + mastOffsetM) * ex;
-          var zB = (lk.elevB + mastOffsetM) * ex;
-          var midBase = (zA + zB) * 0.5;
-          var arcLift;
-          if (lk.obstructed && lk.maxRidgeM) {
-            var ridgeTarget = (lk.maxRidgeM + 120) * ex;
-            arcLift = Math.max(220 * ex, ridgeTarget - midBase);
-          } else {
-            arcLift = Math.max(45, Math.min(480, lk.distM * 0.014)) * ex;
-          }
-          for (var i = 0; i <= steps; i++) {
-            var t = i / steps;
-            var lng = lk.a[0] + (lk.b[0] - lk.a[0]) * t;
-            var lat = lk.a[1] + (lk.b[1] - lk.a[1]) * t;
-            var alt = zA + (zB - zA) * t + arcLift * Math.sin(Math.PI * t);
-            var pm = MC.fromLngLat([lng, lat], alt);
-            pts.push([pm.x - origin[0], pm.y - origin[1], pm.z - origin[2]]);
-          }
-          var col = lk.obstructed
-            ? [0.74, 0.45, 0.98, 0.72]
-            : (lk.bidir ? [0.13, 0.83, 0.93, 0.90] : [0.96, 0.62, 0.04, 0.68]);
-          pushAirRibbon(verts, pts, reachW * (lk.bidir && !lk.obstructed ? 1.12 : 0.82), col);
+          var pA = MC.fromLngLat(lk.a, (lk.elevA + mastOffsetM) * ex);
+          var pB = MC.fromLngLat(lk.b, (lk.elevB + mastOffsetM) * ex);
+          var pts = [
+            [pA.x - origin[0], pA.y - origin[1], pA.z - origin[2]],
+            [pB.x - origin[0], pB.y - origin[1], pB.z - origin[2]]
+          ];
+          var col = lk.bidir ? [0.13, 0.83, 0.93, 0.92] : [0.96, 0.62, 0.04, 0.72];
+          pushAirRibbon(verts, pts, reachW * (lk.bidir ? 1.15 : 0.8), col);
         });
       }
 
-      // 3. Airborne 3D Line-of-Sight Laser Beam (straight line mast-to-mast + impact marker!)
+      // 3. Straight 3D Line-of-Sight Laser Beam (mast-to-mast + red impact marker)
       if (state.losResult) {
         var lr = state.losResult;
-        var losSteps = 24;
-        var losPts = [];
-        var laZ = (lr.elevA + 12) * ex;
-        var lbZ = (lr.elevB + 12) * ex;
-        for (var j = 0; j <= losSteps; j++) {
-          var lt = j / losSteps;
-          var llng = lr.a.coord[0] + (lr.b.coord[0] - lr.a.coord[0]) * lt;
-          var llat = lr.a.coord[1] + (lr.b.coord[1] - lr.a.coord[1]) * lt;
-          var lalt = laZ + (lbZ - laZ) * lt;
-          var lm = MC.fromLngLat([llng, llat], lalt);
-          losPts.push([lm.x - origin[0], lm.y - origin[1], lm.z - origin[2]]);
-        }
-        var losCol = lr.clear ? [0.13, 0.94, 0.45, 0.95] : [0.98, 0.22, 0.22, 0.95];
+        var pLA = MC.fromLngLat(lr.a.coord, (lr.elevA + 18) * ex);
+        var pLB = MC.fromLngLat(lr.b.coord, (lr.elevB + 18) * ex);
+        var losPts = [
+          [pLA.x - origin[0], pLA.y - origin[1], pLA.z - origin[2]],
+          [pLB.x - origin[0], pLB.y - origin[1], pLB.z - origin[2]]
+        ];
+        var losCol = lr.clear ? [0.13, 0.94, 0.45, 0.96] : [0.98, 0.22, 0.22, 0.96];
         pushAirRibbon(verts, losPts, 18 * scaleFactor * mScale, losCol);
 
-        // If blocked, draw a glowing red impact diamond right where terrain hits the beam!
         if (!lr.clear && lr.hitCoord) {
           var hm = MC.fromLngLat(lr.hitCoord, (lr.hitElev + 20) * ex);
-          pushTower(verts, [hm.x - origin[0], hm.y - origin[1], hm.z - origin[2]], towerR * 1.4, towerH * 1.2, [1.0, 0.15, 0.15], false);
+          pushTower(verts, [hm.x - origin[0], hm.y - origin[1], hm.z - origin[2]], towerR * 1.4, towerH * 1.2, [1.0, 0.15, 0.15], false, false);
         }
       }
 
-      // 4. Playable 3D Paper Plane + glowing vapor trail
-      if (state.flight && state.flight.active) {
-        var fl = state.flight;
-        var fm = MC.fromLngLat([fl.lng, fl.lat], fl.alt * ex);
-        var fRel = [fm.x - origin[0], fm.y - origin[1], fm.z - origin[2]];
-        pushPaperPlane(verts, fRel, mScale, fl.heading, fl.pitch, fl.bank);
-        if (fl.trail.length > 1) {
-          var tPts = fl.trail.map(function (tp) {
-            var tm = MC.fromLngLat([tp[0], tp[1]], tp[2] * ex);
-            return [tm.x - origin[0], tm.y - origin[1], tm.z - origin[2]];
-          });
-          pushAirRibbon(verts, tPts, 14 * mScale, [0.22, 0.74, 0.97, 0.65]);
-        }
+      this.staticOrigin = origin;
+      this.staticCount = verts.length / 7;
+      this.builtZoomBucket = Math.round(zoom * 2);
+      this.builtEx = ex;
+      state.worldDirty = false;
+
+      if (this.staticCount > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.staticBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+      }
+    },
+    render: function (gl, args) {
+      if (!state.map || !state.maplibregl) return;
+      var MC = state.maplibregl.MercatorCoordinate;
+      var zoom = state.map.getZoom();
+      var ex = currentEx();
+      var zoomBucket = Math.round(zoom * 2);
+
+      if (state.worldDirty || Math.abs(zoomBucket - this.builtZoomBucket) >= 1 || Math.abs(ex - this.builtEx) > 0.001) {
+        this.rebuildStatic(gl, MC, zoom, ex);
       }
 
-      if (!verts.length) return;
+      var hasFlight = Boolean(state.flight && state.flight.active);
+      if (this.staticCount === 0 && !hasFlight) return;
 
       var matrix = args && args.defaultProjectionData ? args.defaultProjectionData.mainMatrix
         : (args && args.modelViewProjectionMatrix) || args;
@@ -775,15 +813,43 @@
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.buf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.DYNAMIC_DRAW);
       var stride = 28;
       gl.enableVertexAttribArray(this.aPos);
-      gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, stride, 0);
       gl.enableVertexAttribArray(this.aCol);
-      gl.vertexAttribPointer(this.aCol, 4, gl.FLOAT, false, stride, 12);
-      gl.uniformMatrix4fv(this.uMat, false, translated(matrix, origin));
-      gl.drawArrays(gl.TRIANGLES, 0, verts.length / 7);
+
+      // Draw cached static world VBO in 1 single GPU draw call!
+      if (this.staticCount > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.staticBuf);
+        gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, stride, 0);
+        gl.vertexAttribPointer(this.aCol, 4, gl.FLOAT, false, stride, 12);
+        gl.uniformMatrix4fv(this.uMat, false, translated(matrix, this.staticOrigin));
+        gl.drawArrays(gl.TRIANGLES, 0, this.staticCount);
+      }
+
+      // Draw Paper-Plane + trail ONLY when actively flying
+      if (hasFlight) {
+        var fl = state.flight;
+        var fm = MC.fromLngLat([fl.lng, fl.lat], fl.alt * ex);
+        var fOrigin = [fm.x, fm.y, fm.z];
+        var mScale = fm.meterInMercatorCoordinateUnits();
+        var dyn = [];
+        pushPaperPlane(dyn, [0, 0, 0], mScale, fl.heading, fl.pitch, fl.bank);
+        if (fl.trail.length > 1) {
+          var tPts = fl.trail.map(function (tp) {
+            var tm = MC.fromLngLat([tp[0], tp[1]], tp[2] * ex);
+            return [tm.x - fOrigin[0], tm.y - fOrigin[1], tm.z - fOrigin[2]];
+          });
+          pushAirRibbon(dyn, tPts, 14 * mScale, [0.22, 0.74, 0.97, 0.65]);
+        }
+        if (dyn.length > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.dynBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dyn), gl.DYNAMIC_DRAW);
+          gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, stride, 0);
+          gl.vertexAttribPointer(this.aCol, 4, gl.FLOAT, false, stride, 12);
+          gl.uniformMatrix4fv(this.uMat, false, translated(matrix, fOrigin));
+          gl.drawArrays(gl.TRIANGLES, 0, dyn.length / 7);
+        }
+      }
 
       gl.disableVertexAttribArray(this.aPos);
       gl.disableVertexAttribArray(this.aCol);
@@ -1076,7 +1142,7 @@
     state.losStart = null;
     state.losResult = null;
     updateLosBox();
-    if (state.map) state.map.triggerRepaint();
+    markWorldDirty();
   }
 
   function computeLos(a, b) {
@@ -1123,7 +1189,7 @@
     };
     state.losStart = null;
     updateLosBox();
-    if (state.map) state.map.triggerRepaint();
+    markWorldDirty();
   }
 
   function buildLosSvg(profile, clear) {
@@ -1185,7 +1251,7 @@
     state.reachData = null;
     updateReachLabels();
     updateReachBox();
-    if (state.map) state.map.triggerRepaint();
+    markWorldDirty();
   }
 
   function updateReachLabels() {
@@ -1207,14 +1273,11 @@
     if (!state.reachData) { box.innerHTML = ''; return; }
     var d = state.reachData;
     box.classList.add('visible', 'clear');
-    var losInfo = (d.directCount != null && d.reflexCount != null)
-      ? (d.directCount + ' direkt · ' + d.reflexCount + ' Reflexion')
-      : (d.bidir + ' bidir.');
     box.innerHTML =
       '<div class="cs3d-los-head"><span>Reach: ' + escHtml(d.name) + '</span>' +
       '<button type="button" class="cs3d-icon-btn" data-cs3d-reach-clear>×</button></div>' +
-      '<div><strong>' + d.total + ' 3D-Links</strong> (' + losInfo + ') · Max ' + d.maxKm.toFixed(1) + ' km</div>' +
-      '<div style="opacity:.82;font-size:10px;">Türkis = LOS bidir · Orange = einseitig · Violett = Reflexion</div>';
+      '<div><strong>' + d.total + ' 3D-Links</strong> (' + d.bidir + ' bidir.) · Max ' + d.maxKm.toFixed(1) + ' km</div>' +
+      '<div style="opacity:.82;font-size:10px;">Geradlinig: Türkis = bidir · Orange = einseitig</div>';
     var clr = box.querySelector('[data-cs3d-reach-clear]');
     if (clr) clr.addEventListener('click', clearReach);
   }
@@ -1229,8 +1292,6 @@
       var links3d = [];
       var labelFeatures = [];
       var bidirCount = 0;
-      var directCount = 0;
-      var reflexCount = 0;
       var maxKm = 0;
       var elevA = cachedNodeElev(pubkey, originCoord);
 
@@ -1243,20 +1304,14 @@
         var distKm = isFinite(lk.distance_km) ? Number(lk.distance_km) : (distM / 1000);
         if (distKm > maxKm) maxKm = distKm;
         var targetKey = lk.pubkey || '';
-        var item = {
+        links3d.push({
           a: originCoord,
           b: c,
           elevA: elevA,
           elevB: targetKey ? cachedNodeElev(targetKey, c) : groundElevation(c),
           distM: distM,
-          bidir: bidir,
-          obstructed: false,
-          maxRidgeM: 0,
-          sampled: false
-        };
-        classifyReachLink(item);
-        if (item.obstructed) reflexCount++; else directCount++;
-        links3d.push(item);
+          bidir: bidir
+        });
         if (bidir && labelFeatures.length < 16) {
           labelFeatures.push({
             type: 'Feature',
@@ -1271,8 +1326,6 @@
         name: name || (data.node && data.node.name) || pubkey.slice(0, 10),
         total: links3d.length,
         bidir: bidirCount,
-        directCount: directCount,
-        reflexCount: reflexCount,
         maxKm: maxKm,
         links3d: links3d,
         labelFeatures: labelFeatures
@@ -1280,7 +1333,7 @@
       updateReachLabels();
       updateReachBox();
       if (state.tourActive) updateTourHud();
-      if (state.map) state.map.triggerRepaint();
+      markWorldDirty();
     } catch (err) {
       console.warn('[corescope-3d] reach fetch failed', err);
     }
@@ -1615,10 +1668,21 @@
     return { type: 'FeatureCollection', features: features };
   }
 
+  function updateTopbar() {
+    if (!state.topbarEl) return;
+    var cached = false;
+    try { cached = localStorage.getItem(PRELOAD_KEY) === '1'; } catch (_) {}
+    var meta = state.topbarEl.querySelector('[data-cs3d-top-meta]');
+    if (meta) {
+      meta.textContent = state.nodes.size + ' Nodes' + (cached ? ' · Cache ✓' : '');
+    }
+  }
+
   function updateSource() {
     if (!state.map || !state.map.getSource('cs3d-nodes')) return;
     state.map.getSource('cs3d-nodes').setData(featureCollection());
-    state.map.triggerRepaint();
+    updateTopbar();
+    markWorldDirty();
   }
 
   async function refreshHealth() {
@@ -1733,8 +1797,10 @@
     if (state.flight && state.flight.active) stopFlight();
 
     var myToken = ++state.flyToken;
+    state.isFlying = true;
     var key = nodeKey(node);
     state.focusedKey = key || null;
+    markWorldDirty();
     var role = String(node.role || '').toLowerCase();
     if (role === 'repeater' && key) {
       loadRepeaterReach(key, node.name || key.slice(0, 10), coord);
@@ -1751,8 +1817,9 @@
     try { state.map.stop(); } catch (_) {}
     state.map.once('moveend', function () {
       if (myToken !== state.flyToken || !state.active || !state.map) return;
+      state.isFlying = false;
       if (state.flight && state.flight.active) return;
-      scheduleElevRefresh(150);
+      refreshElevCache(true);
       startOrbit();
       if (typeof onArrived === 'function') onArrived();
     });
@@ -2018,6 +2085,48 @@
     if (exVal) exVal.textContent = state.prefs.exaggeration.toFixed(2) + '×';
   }
 
+  function buildLoaderUi(parent) {
+    var loader = document.createElement('div');
+    loader.className = 'cs3d-loader';
+    loader.innerHTML =
+      '<div class="cs3d-loader-card">' +
+        '<div class="cs3d-loader-title">🏔 CarinthiaMesh 3D Terrain</div>' +
+        '<div class="cs3d-loader-sub" data-cs3d-load-sub>Initialisiere 3D-Ansicht…</div>' +
+        '<div class="cs3d-loader-bar"><div class="cs3d-loader-fill" data-cs3d-load-fill></div></div>' +
+        '<button type="button" class="cs3d-loader-skip" data-cs3d-load-skip>Sofort starten</button>' +
+      '</div>';
+    parent.appendChild(loader);
+    state.loaderEl = loader;
+
+    var topbar = document.createElement('div');
+    topbar.className = 'cs3d-topbar' + (state.page === 'live' ? ' cs3d-topbar-live' : '');
+    topbar.innerHTML =
+      '<span class="cs3d-topbar-dot"></span>' +
+      '<span>CarinthiaMesh 3D</span>' +
+      '<span class="cs3d-topbar-meta" data-cs3d-top-meta>Lädt…</span>';
+    parent.appendChild(topbar);
+    state.topbarEl = topbar;
+  }
+
+  function setLoaderProgress(pct, text) {
+    if (!state.loaderEl) return;
+    var fill = state.loaderEl.querySelector('[data-cs3d-load-fill]');
+    var sub = state.loaderEl.querySelector('[data-cs3d-load-sub]');
+    if (fill) fill.style.width = Math.max(4, Math.min(100, Math.round(pct))) + '%';
+    if (sub && text != null) sub.textContent = text;
+  }
+
+  function hideLoader() {
+    if (state.overlay) state.overlay.classList.add('cs3d-ready');
+    if (state.loaderEl) {
+      state.loaderEl.classList.add('hidden');
+      setTimeout(function () {
+        if (state.loaderEl) { state.loaderEl.remove(); state.loaderEl = null; }
+      }, 400);
+    }
+    updateTopbar();
+  }
+
   function buildFlightUi(parent) {
     var hud = document.createElement('div');
     hud.className = 'cs3d-flight-hud';
@@ -2132,6 +2241,7 @@
               '<input type="range" class="cs3d-slider" data-cs3d-ex min="1.0" max="2.5" step="0.05" value="' + state.prefs.exaggeration + '">' +
             '</div>' +
             '<label class="cs3d-toggle-row"><span>Node-Namen anzeigen</span><input type="checkbox" data-cs3d-labels ' + (state.prefs.labelsEnabled ? 'checked' : '') + '></label>' +
+            '<button type="button" class="cs3d-btn" data-cs3d-precache>Kärnten-Kacheln cachen (~25 MB)</button>' +
           '</div>' +
         '</details>' +
         '<div class="cs3d-actions">' +
@@ -2212,10 +2322,27 @@
       else startOrbit();
     });
     dock.querySelector('[data-cs3d-reset]').addEventListener('click', function () {
+      state.flyToken++;
+      state.isFlying = false;
       stopOrbit();
       stopTour();
       if (state.map) state.map.easeTo({ pitch: 58, bearing: 0, duration: 500 });
     });
+    var precacheBtn = dock.querySelector('[data-cs3d-precache]');
+    if (precacheBtn) {
+      precacheBtn.addEventListener('click', function () {
+        precacheBtn.disabled = true;
+        precacheBtn.textContent = 'Lade Kacheln… 0%';
+        preloadCarinthiaTiles(state.prefs.basemap, function (done, total) {
+          precacheBtn.textContent = 'Lade Kacheln… ' + Math.round((done / total) * 100) + '%';
+        }, function () { return !state.active; }).then(function () {
+          try { localStorage.setItem(PRELOAD_KEY, '1'); } catch (_) {}
+          precacheBtn.disabled = false;
+          precacheBtn.textContent = 'Kärnten-Cache aktualisiert ✓';
+          updateTopbar();
+        });
+      });
+    }
 
     var searchInput = dock.querySelector('[data-cs3d-search]');
     var searchList = dock.querySelector('[data-cs3d-search-list]');
@@ -2287,6 +2414,7 @@
       state.resizeObserver.observe(host);
     }
 
+    buildLoaderUi(overlay.parentElement);
     buildFlightUi(overlay.parentElement);
     buildDock(overlay.parentElement);
     ensurePicker();
@@ -2296,10 +2424,41 @@
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
 
+    var loaderSkipped = false;
+    if (state.loaderEl) {
+      var skipBtn = state.loaderEl.querySelector('[data-cs3d-load-skip]');
+      if (skipBtn) {
+        skipBtn.addEventListener('click', function () {
+          loaderSkipped = true;
+          hideLoader();
+        });
+      }
+    }
+
     try {
+      setLoaderProgress(12, 'Lade 3D-Engine…');
       var maplibregl = await window.MC_loadMapLibre();
       if (!state.active || overlay !== state.overlay) return;
       state.maplibregl = maplibregl;
+
+      var alreadyCached = false;
+      try { alreadyCached = localStorage.getItem(PRELOAD_KEY) === '1'; } catch (_) {}
+
+      // Start background/initial Carinthia tile preload into browser disk cache (30d immutable)
+      var preloadPromise = alreadyCached
+        ? Promise.resolve()
+        : preloadCarinthiaTiles(state.prefs.basemap, function (done, total) {
+            if (loaderSkipped) return;
+            var pct = 15 + (done / Math.max(1, total)) * 75;
+            setLoaderProgress(pct, 'Lade Kärnten-Kacheln in Browser-Cache (' + done + '/' + total + ')…');
+          }, function () { return loaderSkipped || !state.active; }).then(function () {
+            if (!loaderSkipped && state.active) {
+              try { localStorage.setItem(PRELOAD_KEY, '1'); } catch (_) {}
+            }
+          });
+
+      if (alreadyCached) setLoaderProgress(60, 'Lade 3D-Gelände aus Browser-Cache…');
+
       var view = savedView(page);
       var initialStyle = styleForBasemap(state.prefs.basemap);
       var maxPr = isMobileViewport() ? 1.5 : 2;
@@ -2317,19 +2476,17 @@
         dragRotate: true,
         pixelRatio: Math.min(window.devicePixelRatio || 1, maxPr),
         fadeDuration: 0,
-        maxTileCacheSize: isMobileViewport() ? 128 : 256,
+        maxTileCacheSize: isMobileViewport() ? 256 : 512,
         refreshExpiredTiles: false,
         attributionControl: true
       });
 
-      var revealOverlay = function () {
-        if (state.overlay) state.overlay.classList.add('cs3d-ready');
-      };
-      setTimeout(revealOverlay, 500);
+      var mapLoadedResolve;
+      var mapLoadedPromise = new Promise(function (resolve) { mapLoadedResolve = resolve; });
 
       state.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
       ['dragstart', 'mousedown', 'touchstart', 'wheel'].forEach(function (ev) {
-        state.map.on(ev, function () { state.flyToken++; stopOrbit(); stopTour(); });
+        state.map.on(ev, function () { state.flyToken++; state.isFlying = false; stopOrbit(); stopTour(); });
       });
       state.map.once('style.load', function () { makeLayers(); });
       state.map.on('load', function () {
@@ -2338,20 +2495,24 @@
         bindNodeInteractions();
         refreshNodes();
         refreshHealth();
-        revealOverlay();
-        scheduleElevRefresh(250);
+        if (mapLoadedResolve) { mapLoadedResolve(); mapLoadedResolve = null; }
       });
       state.map.on('idle', function () {
-        revealOverlay();
-        scheduleElevRefresh(150);
-      });
-      state.map.on('sourcedata', function (ev) {
-        if (ev && ev.sourceId === 'cs3d-terrain' && ev.isSourceLoaded) scheduleElevRefresh(350);
+        if (!state.isFlying && !state.orbitActive) scheduleElevRefresh(200);
       });
       state.map.on('moveend', persistView);
       state.map.on('error', function (event) { console.warn('[corescope-3d] MapLibre error', event && event.error); });
       connectLiveFeed();
       state.refresh = setInterval(function () { refreshNodes(); refreshHealth(); }, REFRESH_MS);
+
+      // Wait until both MapLibre load AND Carinthia tile preload complete (or max 12s / user skip)
+      var safetyTimeout = new Promise(function (resolve) { setTimeout(resolve, 12000); });
+      await Promise.race([Promise.all([mapLoadedPromise, preloadPromise]), safetyTimeout]);
+      if (state.active) {
+        setLoaderProgress(100, 'Bereit!');
+        refreshElevCache(true);
+        hideLoader();
+      }
     } catch (error) {
       console.error('[corescope-3d] could not start 3D map', error);
       deactivate();
@@ -2389,14 +2550,17 @@
     if (state.flightHud) state.flightHud.remove();
     if (state.flightPad) state.flightPad.remove();
     if (state.tourHud) state.tourHud.remove();
+    if (state.loaderEl) state.loaderEl.remove();
+    if (state.topbarEl) state.topbarEl.remove();
     if (state.host) {
       state.host.classList.remove('cs3d-active');
       var option = pickerFor(state.host) && pickerFor(state.host).querySelector('.cs3d-option');
       if (option) option.setAttribute('aria-pressed', 'false');
     }
     state.active = false;
+    state.isFlying = false;
     state.terrainEnabled = false;
-    state.page = state.host = state.overlay = state.dock = state.flightHud = state.flightPad = state.tourHud = state.map = state.refresh = null;
+    state.page = state.host = state.overlay = state.dock = state.flightHud = state.flightPad = state.tourHud = state.loaderEl = state.topbarEl = state.map = state.refresh = null;
     ensurePicker();
   }
 
