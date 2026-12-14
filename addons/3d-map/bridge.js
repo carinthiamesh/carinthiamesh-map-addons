@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-13.7';
+  var BRIDGE_VERSION = '2026-12-14.1';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -1398,20 +1398,6 @@
   }
 
   // ---- 360° Orbit & Carinthia Summit Tour --------------------------------
-  function setFreeCamOrbit(tLng, tLat, tAlt, radiusM, heightM, angleDeg) {
-    if (!state.map || !state.maplibregl || typeof state.map.getFreeCameraOptions !== 'function') return false;
-    var MC = state.maplibregl.MercatorCoordinate;
-    var rad = angleDeg * Math.PI / 180;
-    var camLat = tLat - (radiusM * Math.cos(rad)) / 111320;
-    var camLng = tLng - (radiusM * Math.sin(rad)) / (111320 * Math.max(0.2, Math.cos(tLat * Math.PI / 180)));
-    var camAlt = tAlt + heightM;
-    var cam = state.map.getFreeCameraOptions();
-    cam.position = MC.fromLngLat([camLng, camLat], camAlt);
-    cam.lookAtPoint([tLng, tLat], tAlt);
-    state.map.setFreeCameraOptions(cam);
-    return true;
-  }
-
   function stopOrbit() {
     if (!state.orbitActive && !state.orbitRaf) return;
     state.orbitActive = false;
@@ -1426,25 +1412,16 @@
     if (!state.orbitLastTs) state.orbitLastTs = ts;
     var dt = Math.min(0.08, (ts - state.orbitLastTs) / 1000);
     state.orbitLastTs = ts;
-    if (state.orbitTarget) {
-      state.orbitTarget.angle = (state.orbitTarget.angle + ORBIT_DEG_PER_SEC * dt) % 360;
-      setFreeCamOrbit(
-        state.orbitTarget.lng, state.orbitTarget.lat, state.orbitTarget.alt,
-        state.orbitTarget.radius, state.orbitTarget.height, state.orbitTarget.angle
-      );
-    } else {
-      state.map.setBearing(state.map.getBearing() + ORBIT_DEG_PER_SEC * dt);
-    }
+    state.map.setBearing(state.map.getBearing() + ORBIT_DEG_PER_SEC * dt);
     state.orbitRaf = requestAnimationFrame(orbitStep);
   }
 
-  function startOrbit(targetOpt, startTs) {
+  function startOrbit(startTs) {
     if (!state.map) return;
     if (state.flight && state.flight.active) stopFlight();
     state.orbitActive = true;
-    state.orbitTarget = targetOpt || null;
-    state.orbitLastTs = startTs || 0;
-    if (!state.orbitTarget && state.map.getPitch() < 55) state.map.easeTo({ pitch: 72, duration: 450 });
+    state.orbitLastTs = (typeof startTs === 'number' && startTs > 0) ? startTs : 0;
+    if (!startTs && state.map.getPitch() < 55) state.map.easeTo({ pitch: 72, duration: 450 });
     if (!state.orbitRaf) state.orbitRaf = requestAnimationFrame(orbitStep);
     updateOrbitButton();
   }
@@ -1879,31 +1856,35 @@
     if (state.glideRaf) { cancelAnimationFrame(state.glideRaf); state.glideRaf = null; }
   }
 
-  // True 3D FreeCamera helicopter glide (decoupled from valleys underneath -> ZERO terrain bumps & seamless orbit handoff!)
-  function glideTo3D(endLng, endLat, endElevRaw, radiusM, heightM, durationMs, onDone, keepRotating) {
-    if (!state.map || !state.maplibregl) return;
+  // Smooth native MapLibre 60 FPS aerial arc glide with explicit center elevation (zero terrain bumps!) & continuous rotation
+  function glideTo(targetLng, targetLat, targetZoom, targetPitch, targetBearing, durationMs, onDone, keepRotating, targetElevRaw) {
+    if (!state.map) return;
     stopGlide();
     var myToken = state.flyToken;
     state.isFlying = true;
 
-    var MC = state.maplibregl.MercatorCoordinate;
     var ex = currentEx();
-    var endTgtAlt = Math.max(0, endElevRaw || 0) * ex;
+    var startC = state.map.getCenter();
+    var startLng = startC.lng, startLat = startC.lat;
+    var startZoom = state.map.getZoom();
+    var startPitch = state.map.getPitch();
+    var startBearing = state.map.getBearing();
+    var dBearing = ((targetBearing - startBearing + 540) % 360) - 180;
 
-    // Extract current 3D camera position & look-at target cleanly
-    var startCam = state.map.getFreeCameraOptions();
-    var startCamLngLat = startCam.position.toLngLat();
-    var startCamAlt = startCam.position.toAltitude();
-    var startCenter = state.map.getCenter();
-    var startTgtLng = state.orbitTarget ? state.orbitTarget.lng : startCenter.lng;
-    var startTgtLat = state.orbitTarget ? state.orbitTarget.lat : startCenter.lat;
-    var startTgtAlt = state.orbitTarget ? state.orbitTarget.alt : (groundElevation([startCenter.lng, startCenter.lat]) * ex);
-    var startAngle = state.orbitTarget ? state.orbitTarget.angle : state.map.getBearing();
+    var startElev = (typeof state.map.getCenterElevation === 'function')
+      ? state.map.getCenterElevation()
+      : (groundElevation([startLng, startLat]) * ex);
+    if (!isFinite(startElev)) startElev = 0;
 
-    var distKm = haversine([startTgtLng, startTgtLat], [endLng, endLat]) / 1000;
-    // High true-3D aerial arc clearance over the Alps (never touches ridges!)
-    var peakClearance = Math.max(startCamAlt, endTgtAlt + heightM) + Math.min(3400, Math.max(1200, distKm * 65)) * ex;
-    var arcLiftM = Math.max(800, peakClearance - (startCamAlt + endTgtAlt + heightM) * 0.5);
+    var endElev = (isFinite(targetElevRaw) && targetElevRaw > 0)
+      ? (targetElevRaw * ex)
+      : (groundElevation([targetLng, targetLat]) * ex);
+    if (!isFinite(endElev)) endElev = startElev;
+
+    var distKm = haversine([startLng, startLat], [targetLng, targetLat]) / 1000;
+    var zoomDip = Math.min(2.0, Math.max(0.85, distKm / 20));
+    var pitchDip = Math.min(16, Math.max(6, distKm * 0.35));
+    var elevArcM = Math.min(1200, Math.max(250, distKm * 18)) * ex;
     var startTs = 0;
 
     function step(ts) {
@@ -1911,73 +1892,46 @@
       if (myToken !== state.flyToken || !state.active || !state.map) return;
       if (!startTs) startTs = ts;
       var elapsedMs = ts - startTs;
-      var rawT = Math.min(1, elapsedMs / Math.max(300, durationMs));
-      // Ultra-smooth quintic ease-in-out (zero jerk at start and end!)
+      var rawT = Math.min(1, elapsedMs / Math.max(250, durationMs));
+      // Smooth quintic ease-in-out (zero jerk at start and arrival!)
       var e = rawT < 0.5
         ? 16 * rawT * rawT * rawT * rawT * rawT
         : 1 - Math.pow(-2 * rawT + 2, 5) / 2;
       var arc = Math.sin(Math.PI * rawT);
 
-      var curAngle = keepRotating
-        ? (startAngle + ORBIT_DEG_PER_SEC * (elapsedMs / 1000))
-        : startAngle;
+      var curLng = startLng + (targetLng - startLng) * e;
+      var curLat = startLat + (targetLat - startLat) * e;
+      var curZoom = startZoom + (targetZoom - startZoom) * e - zoomDip * arc;
+      var curPitch = startPitch + (targetPitch - startPitch) * e - pitchDip * arc;
+      var curElev = startElev + (endElev - startElev) * e + elevArcM * arc;
+      var curBearing = keepRotating
+        ? (startBearing + ORBIT_DEG_PER_SEC * (elapsedMs / 1000))
+        : (startBearing + dBearing * e);
 
-      // Exact destination camera coordinates at curAngle so frame rawT=1 matches orbitStep bit-for-bit!
-      var rad = curAngle * Math.PI / 180;
-      var destCamLat = endLat - (radiusM * Math.cos(rad)) / 111320;
-      var destCamLng = endLng - (radiusM * Math.sin(rad)) / (111320 * Math.max(0.2, Math.cos(endLat * Math.PI / 180)));
-      var destCamAlt = endTgtAlt + heightM;
-
-      var curCamLng = startCamLngLat.lng + (destCamLng - startCamLngLat.lng) * e;
-      var curCamLat = startCamLngLat.lat + (destCamLat - startCamLngLat.lat) * e;
-      var curCamAlt = startCamAlt + (destCamAlt - startCamAlt) * e + arcLiftM * arc;
-
-      var curTgtLng = startTgtLng + (endLng - startTgtLng) * e;
-      var curTgtLat = startTgtLat + (endLat - startTgtLat) * e;
-      var curTgtAlt = startTgtAlt + (endTgtAlt - startTgtAlt) * e;
-
-      var cam = state.map.getFreeCameraOptions();
-      cam.position = MC.fromLngLat([curCamLng, curCamLat], curCamAlt);
-      cam.lookAtPoint([curTgtLng, curTgtLat], curTgtAlt);
-      state.map.setFreeCameraOptions(cam);
+      state.map.jumpTo({
+        center: [curLng, curLat],
+        zoom: curZoom,
+        pitch: curPitch,
+        bearing: curBearing,
+        elevation: curElev
+      });
 
       if (rawT < 1) {
         state.glideRaf = requestAnimationFrame(step);
       } else {
         state.isFlying = false;
-        var handoffTarget = {
-          lng: endLng, lat: endLat, alt: endTgtAlt,
-          radius: radiusM, height: heightM, angle: curAngle % 360
-        };
-        if (typeof onDone === 'function') onDone(handoffTarget, ts);
+        if (typeof onDone === 'function') onDone(ts);
       }
     }
 
     state.glideRaf = requestAnimationFrame(step);
   }
 
-  // Fallback wrapper used by MeshCore Demo overview angles
-  function glideTo(targetLng, targetLat, targetZoom, targetPitch, targetBearing, durationMs, onDone, keepRotating) {
-    var elev = groundElevation([targetLng, targetLat]);
-    // Approximate orbit radius & height from zoom & pitch
-    var radiusM = Math.max(3200, Math.min(28000, Math.pow(2, 14.5 - targetZoom) * 1400));
-    var pitchRad = Math.max(35, Math.min(78, targetPitch)) * Math.PI / 180;
-    var heightM = radiusM / Math.tan(pitchRad);
-    glideTo3D(targetLng, targetLat, elev, radiusM, heightM, durationMs, function (handoffTarget, ts) {
-      if (typeof onDone === 'function') onDone(handoffTarget, ts);
-    }, keepRotating);
-  }
-
   function flyToNode(node, fromTour, onArrived) {
     var coord = coordinates(node);
     if (!coord || !state.map) return;
     if (!fromTour) stopTour();
-    // Preserve current orbitTarget briefly so glideTo3D reads its exact angle/target seamlessly, then clear RAF
-    var prevOrbit = state.orbitTarget;
-    if (state.orbitRaf) { cancelAnimationFrame(state.orbitRaf); state.orbitRaf = null; }
-    state.orbitActive = false;
-    state.orbitTarget = prevOrbit;
-    updateOrbitButton();
+    stopOrbit();
     if (state.flight && state.flight.active) stopFlight();
 
     var key = nodeKey(node);
@@ -1991,23 +1945,19 @@
     var cur = state.map.getCenter();
     var distKm = haversine([cur.lng, cur.lat], coord) / 1000;
     var duration = fromTour
-      ? Math.max(3000, Math.min(5200, Math.round(2400 + distKm * 45)))
-      : Math.max(1800, Math.min(3400, Math.round(1400 + distKm * 32)));
+      ? Math.max(2800, Math.min(4800, Math.round(2200 + distKm * 42)))
+      : Math.max(1600, Math.min(3200, Math.round(1300 + distKm * 30)));
+    var targetZoom = fromTour ? 12.75 : Math.max(Math.min(state.map.getZoom(), 13.4), 12.65);
+    var targetPitch = 74;
+    var targetElevRaw = cachedNodeElev(key, coord);
 
-    // Flatter, closer alpine view: 4.0 km radius at +1.15 km height (~74° flat horizon!)
-    var targetElev = cachedNodeElev(key, coord);
-    var radiusM = fromTour ? 4000 : 3600;
-    var heightM = fromTour ? 1150 : 1050;
-
-    glideTo3D(coord[0], coord[1], targetElev, radiusM, heightM, duration, function (handoffTarget, ts) {
+    glideTo(coord[0], coord[1], targetZoom, targetPitch, state.map.getBearing(), duration, function (endTs) {
       if (!state.active || !state.map) return;
       if (state.flight && state.flight.active) return;
-      // Start orbit on the EXACT handoff timestamp with identical 3D coordinates (zero hitch!)
-      startOrbit(handoffTarget, ts);
-      // Defer elevation cache refresh so the handoff frame has zero pause
+      startOrbit(endTs);
       setTimeout(function () { if (state.active) refreshElevCache(true); }, 180);
       if (typeof onArrived === 'function') onArrived();
-    }, true);
+    }, true, targetElevRaw);
   }
 
   // ---- Interactive MeshCore Explainer Demo (0-Hop / 1-Hop / Multi-Hop / Flood vs Direct)
