@@ -12,8 +12,9 @@ body.cs3d-fullscreen {
 .cs3d-stage {
   position: fixed !important;
   inset: 0 !important;
-  width: 100vw !important;
-  height: 100vh !important;
+  width: 100% !important;
+  height: 100% !important;
+  height: 100dvh !important;
   z-index: 99999 !important;
   background: #0b071c;
   overflow: hidden;
@@ -928,21 +929,52 @@ body.cs3d-fullscreen {
     top: 52px;
   }
 
+  .cs3d-topbar {
+    left: 10px;
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    padding: 5px 10px;
+    font-size: 11px;
+    max-width: calc(100vw - 145px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cs3d-exit-pill {
+    right: 10px;
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    padding: 6px 11px;
+    font-size: 11px;
+  }
+
+  .cs3d-tour-hud {
+    top: calc(50px + env(safe-area-inset-top, 0px));
+    padding: 6px 10px;
+    font-size: 11px;
+    gap: 6px;
+  }
+
   .cs3d-dock {
-    right: 8px;
-    bottom: 10px;
-    width: calc(100vw - 16px);
+    right: 10px;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+    width: calc(100vw - 20px);
     max-width: 340px;
     padding: 9px 10px;
   }
 
   .cs3d-dock.cs3d-dock-live {
-    bottom: 66px;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .cs3d-dock-body {
+    max-height: 55dvh;
   }
 
   .cs3d-dock.collapsed {
     width: auto;
-    padding: 6px 9px;
+    padding: 7px 11px;
+    border-color: rgba(167, 139, 250, 0.65);
+    background: rgba(24, 16, 56, 0.94);
   }
 
   .cs3d-icon-btn,
@@ -952,8 +984,15 @@ body.cs3d-fullscreen {
     font-size: 12px;
   }
 
+  .cs3d-demo-card {
+    left: 10px;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    width: calc(100vw - 20px);
+    padding: 10px 12px;
+  }
+
   .cs3d-flight-hud {
-    top: 52px;
+    top: calc(50px + env(safe-area-inset-top, 0px));
     font-size: 11px;
     padding: 6px 10px;
     gap: 8px;
@@ -961,6 +1000,14 @@ body.cs3d-fullscreen {
 
   .cs3d-flight-pad {
     left: 10px;
-    bottom: 14px;
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .cs3d-flight-pad.cs3d-pad-live {
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .corescope-3d-map .maplibregl-ctrl-bottom-left {
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px)) !important;
   }
 }

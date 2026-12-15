@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-14.1';
+  var BRIDGE_VERSION = '2026-12-15.1';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -234,26 +234,44 @@
 
   function ensureNavbarLink() {
     try {
-      if (document.querySelector('[data-cs3d-nav="1"]')) return;
-      var ref = document.querySelector('a[href="#/live"], a[href="#/map"]');
-      if (!ref || !ref.parentElement) return;
-      var isLi = ref.parentElement.tagName === 'LI';
-      var anchor = isLi ? ref.parentElement : ref;
-      if (!anchor.parentElement) return;
+      // Inject into EVERY CoreScope nav container (desktop navbar + mobile bottom bar / "More" drawer)
+      var refs = document.querySelectorAll('a[href="#/live"], a[href="#/map"]');
+      var handledContainers = [];
+      refs.forEach(function (ref) {
+        if (!ref || !ref.parentElement) return;
+        if (ref.closest('.cs3d-stage, .cs3d-dock, main, [role="main"]')) return;
+        var isLi = ref.parentElement.tagName === 'LI';
+        var anchor = isLi ? ref.parentElement : ref;
+        var container = anchor.parentElement;
+        if (!container || container === document.body) return;
+        if (handledContainers.indexOf(container) !== -1) return;
+        handledContainers.push(container);
+        if (container.querySelector('[data-cs3d-nav="1"]')) return;
 
-      var cloned = anchor.cloneNode(true);
-      var link = isLi ? cloned.querySelector('a') : cloned;
-      if (!link) return;
-      link.setAttribute('href', '#/3d');
-      link.setAttribute('data-cs3d-nav', '1');
-      link.removeAttribute('aria-current');
-      link.classList.remove('active', 'current', 'selected');
-      // Remove any nested SVG icon so text is crisp and clean
-      var svg = link.querySelector('svg');
-      if (svg) svg.remove();
-      link.textContent = '3D';
-      link.title = '3D-Geländekarte (Vollbild)';
-      anchor.insertAdjacentElement('afterend', cloned);
+        // Prefer placing right after #/live if present in this container
+        var liveInSame = container.querySelector('a[href="#/live"]');
+        if (liveInSame && liveInSame.parentElement) {
+          var liveIsLi = liveInSame.parentElement.tagName === 'LI';
+          var liveAnchor = liveIsLi ? liveInSame.parentElement : liveInSame;
+          if (liveAnchor.parentElement === container) {
+            isLi = liveIsLi;
+            anchor = liveAnchor;
+          }
+        }
+
+        var cloned = anchor.cloneNode(true);
+        var link = isLi ? cloned.querySelector('a') : cloned;
+        if (!link) return;
+        link.setAttribute('href', '#/3d');
+        link.setAttribute('data-cs3d-nav', '1');
+        link.removeAttribute('aria-current');
+        link.classList.remove('active', 'current', 'selected');
+        var svg = link.querySelector('svg');
+        if (svg) svg.remove();
+        link.textContent = '3D';
+        link.title = '3D-Geländekarte (Vollbild)';
+        anchor.insertAdjacentElement('afterend', cloned);
+      });
     } catch (_) {}
   }
 
