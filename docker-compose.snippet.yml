@@ -5,8 +5,10 @@ services:
     entrypoint: ["/bin/sh", "/addons-start.sh"]
     volumes:
       - ./addons/core/start.sh:/addons-start.sh:ro
-      # naming-scheme marks (addons/schema-badge)
-      - ./addons/schema-badge/schema-badge.js:/app/public/schema-badge.js:ro
+      # display names for AT-LV8-... nodes (addons/display-names), live since 2026-12-16
+      - ./addons/display-names/display-names.js:/app/public/display-names.js:ro
+      # naming-scheme marks (addons/schema-badge), switched off since 2026-12-16 on the live map
+      # - ./addons/schema-badge/schema-badge.js:/app/public/schema-badge.js:ro
       # local Copernicus/BEV terrain tiles (addons/alpine-terrain)
       - ./addons/alpine-terrain/tiles:/app/public/terrain:ro
       # optional: repeater health map badge & Caddy route (addons/repeater-health)

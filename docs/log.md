@@ -46,3 +46,40 @@ and `tools/check-rule.js` (18 nodes marked on 2026-12-05).
 - Tested in a separate browser tab on the live map with the add-on injected and test values for four real repeater names (ok, low, critical, stale) answered by a stub instead of the service: list badges, map popup and ring, live ring, tooltip, panel and legend all shown. Nothing on the server was changed.
 - Found during the test: the name cell in the nodes list is `nowrap` with hidden overflow, so a badge beside the name is cut off on narrow screens. The health badge therefore goes on its own line. The naming-scheme badge has the same limit; not changed.
 
+## 2026-12-16: naming marks off, LV8 display names (live on the server)
+
+Done by hand on the map server (Michael Linder with Claude), copies put into this repo
+afterwards. Backup of the changed files on the server: `/root/bak-20261216-2112/`. Times UTC.
+
+| Time | Change |
+|---|---|
+| 21:12 | Backup of `schema-badge.js`, `docker-compose.yml`, `nginx.conf`, `bridge.js`, `bridge.css`. |
+| about 21:14 | Marks off. Map: `schema-badge.js` replaced by an empty stub (written in place, served at once, no restart). 3D map: `isOffSchemaNode` returns `false` (here: `SCHEMA_MARKS_ENABLED = false`). |
+| 21:18 | Display names v1: fixed table for the 15 `AT-LV8-…` nodes, rewriting `/api/nodes` responses in the browser. On the server it was added to the stub `schema-badge.js` (map) and put in front of `bridge.js` (3D map). Checked in a fresh tab: nodes list, node detail with original name, 3D map labels. |
+| after 21:18 | `AT-LV8-GerlitzenGipfel` shown as `AT-VL-Gerlitzen-Gipfel` (was `AT-VL-Gerlitzen`). |
+| later | Display names v2: rule for `AT-LV8-…` nodes outside the table (district from the three nearest scheme nodes). Tested locally against the live node list, then checked on the served files and in a fresh tab. No new `AT-LV8` node existed, so the rule has not yet run on a real new node. |
+| | Moved into this repo as the separate add-on `addons/display-names/`, the mount of `schema-badge.js` commented out in `docker-compose.snippet.yml`, `display-names.js` added to the loader. |
+
+**Differences between this repo and the live server.** On the server the display-names code is
+inside the file that is mounted as `schema-badge.js` (map) and at the top of `bridge.js`. With
+this repo it needs a mount for `display-names.js` and the changed `start.sh`, and `bridge.js`
+from here. The live `bridge.js` is version 2026-12-16.22, the one in this repo 2026-12-16.23; the live
+file has not been replaced.
+
+### Decisions
+
+- **Display only, not a rename in the database.** Names arrive with every advert, a change in
+  the database would be overwritten at the next one.
+- **Rewrite the data, not the markup.** The page receives the new name everywhere (list, map,
+  live view, 3D map) without hooking into CoreScope's HTML. Live packets that carry a name are
+  only rewritten when the node list was loaded first.
+- **Fixed table first, rule second.** The rule is wrong at district borders (3 of 15), so the
+  known nodes are fixed.
+- **Marks off for all nodes**, not only LV8 (decision of the operator).
+
+### Open
+
+- Check the rule on a real new `AT-LV8` node.
+- Health add-on (port 3080) not checked for old names.
+- Ask the operators for the real district of Gerlitzen / Falkert / Magdalensberg.
+

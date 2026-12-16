@@ -4,7 +4,46 @@ Add-ons for the CarinthiaMesh map (https://map.carinthiamesh.com), which runs
 [CoreScope](https://github.com/Kpa-clawbot/CoreScope). The add-ons are loaded from outside;
 the CoreScope image itself stays unchanged.
 
-## Naming scheme check (live since 2026-12-05)
+## Display names for AT-LV8 nodes (live since 2026-12-16)
+
+Several repeaters of the ÖVSV Landesverband Kärnten advertise names of the form
+`AT-LV8-ADL864-Spittal 1`, not the district scheme. Asking the operators to rename them got no
+answer, and removing the nodes from the map would leave holes in it. So the map shows them
+under a scheme name instead, for example `AT-SP-Spittal-1`. **This changes the display only.**
+The devices keep advertising their own name.
+
+`addons/display-names/display-names.js` rewrites the node data the page receives (fetch
+responses and WebSocket messages) before CoreScope draws it:
+
+- **Fixed table `MAP`** for the 15 nodes seen on 2026-12-15. The districts were derived from
+  the positions and are not agreed with the operators; `AT-VL-Gerlitzen-Gipfel` is the least
+  certain. The table wins over the rule.
+- **Rule for every other `AT-LV8-…` node:** the district is the majority among the three
+  nearest nodes that already follow the scheme (nodes without position, or with no neighbour
+  within 30 km, keep their device name). The place comes from the device name: `ADL<number>-` is
+  dropped, spaces become hyphens, so `AT-LV8-ADL999-Irgendwo` becomes `AT-<district>-Irgendwo`.
+- **Node detail:** the name carries the original, "AT-FE-Falkert (Original: AT-LV8-Falkert,
+  entspricht nicht der Namensgebung)", and for rule names "…; Bezirk aus der Lage abgeleitet".
+  Lists, maps and the live view show only the new name.
+
+Known limits: the rule is not exact. Run against the 15 fixed nodes it agrees with the table in
+10 cases; in 3 the district is the neighbour's (`Falkert`, `Gerlitzen`, `Magdalensberg`, all at
+a district border), in 2 only the place spelling differs. Search finds a node under its display
+name, not under `LV8`. Analyses that read the device name through the API (wiki, `!netz`) do
+not see display names. If an operator renames the device, the table entry simply stops matching.
+
+The 3D map is its own page and does not load the add-on; `addons/3d-map/bridge.js` carries a
+copy between two marker lines. After every change to `display-names.js` run
+`addons/display-names/sync-bridge.sh` and commit both files. Check the rule with
+`node addons/display-names/check-rule.js` (prints rule result against the table for every fixed
+node and which `AT-LV8` nodes are outside the table).
+
+## Naming scheme check (live 2026-12-05 to 2026-12-16, switched off)
+
+**Switched off on 2026-12-16.** The mount line in `docker-compose.snippet.yml` is commented
+out; the file stays here and can be mounted again. In the 3D map the marks are off through
+`SCHEMA_MARKS_ENABLED` in `bridge.js` (the "Namensschema prüfen" toggle was already off by
+default). The rest of this section describes the add-on as it works when mounted.
 
 Fixed nodes (repeater, room server) should be named `AT-<Bezirkskennzeichen>-<Name>`,
 for example `AT-SP-Goldeck` (scheme: https://meshcore.at/#node-naming).
@@ -97,6 +136,9 @@ the file to the server.
 |---|---|
 | `addons/core/start.sh` | Container entrypoint wrapper: adds one script tag per mounted add-on to the image's own `index.html`, then runs the normal entrypoint. |
 | `addons/core/Caddyfile` | CoreScope's Caddy plus optional `/health/` route. |
+| `addons/display-names/display-names.js` | Display names for `AT-LV8-…` nodes. Served as `/display-names.js`. |
+| `addons/display-names/check-rule.js` | Compares the rule with the fixed table against the public node list. |
+| `addons/display-names/sync-bridge.sh` | Copies `display-names.js` into `addons/3d-map/bridge.js`. |
 | `addons/schema-badge/schema-badge.js` | Naming-scheme check add-on. Served as `/schema-badge.js`. |
 | `addons/schema-badge/check-rule.js` | Runs the rule against the public node list and checks that the page loads the script. |
 | `addons/repeater-health/repeater-health.js` | Repeater health display. Served as `/repeater-health.js`. |
