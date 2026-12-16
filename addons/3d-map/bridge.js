@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.22';
+  var BRIDGE_VERSION = '2026-12-16.23';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -1040,7 +1040,7 @@
         this.rebuildStatic(gl, MC, zoom, ex);
       }
 
-      var hasPulses = Boolean(state.prefs.arcsEnabled && state.pulses.length > 0);
+      var hasPulses = Boolean(state.prefs.arcsEnabled && state.pulses.length > 0 && currentQuality() !== 'ultra');
       if (this.beaconCount === 0 && this.staticCount === 0 && !hasPulses) return;
 
       var matrix = args && args.defaultProjectionData ? args.defaultProjectionData.mainMatrix
@@ -1076,7 +1076,7 @@
         gl.depthMask(false);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         var dpr = targetPixelRatio();
-        var zoomScale = Math.max(0.65, Math.min(1.25, 0.58 + (zoom - 7.5) * 0.11));
+        var zoomScale = Math.max(0.65, Math.min(1.25, 0.58 + (zoom - 7.5) * 0.11)) * (currentQuality() === 'ultra' ? 0.72 : 1.0);
         gl.enableVertexAttribArray(this.baPos);
         gl.enableVertexAttribArray(this.baCol);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.beaconBuf);
@@ -1338,6 +1338,8 @@
         stageTvRoute(pkt, route);
         return true;
       }
+      // In Ultra-Perf mode: skip 20% ambient background arcs completely for max FPS!
+      if (currentQuality() === 'ultra') return false;
       if (state.routeSeen.has(route.key) && now - state.routeSeen.get(route.key) < 15000) return false;
       state.routeSeen.set(route.key, now);
       if (state.routeSeen.size > 400) state.routeSeen.forEach(function (t, k) { if (now - t > 15000) state.routeSeen.delete(k); });
@@ -1501,16 +1503,18 @@
         gl.uniform3f(u.u_color, r.rgb[0], r.rgb[1], r.rgb[2]);
         gl.uniform1f(u.u_head, t.head);
         var opMul = r.opacityMul != null ? r.opacityMul : 1.0;
-        gl.blendFunc(gl.ONE, gl.ONE);
-        gl.uniform1f(u.u_width, 7.0 * ratio);
-        gl.uniform1f(u.u_opacity, 0.52 * t.opacity * opMul);
-        gl.uniform1f(u.u_base, BASE_ALPHA * 0.8);
-        gl.uniform1f(u.u_core, 0.0);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, r.vertexCount);
+        if (currentQuality() !== 'ultra') {
+          gl.blendFunc(gl.ONE, gl.ONE);
+          gl.uniform1f(u.u_width, 7.0 * ratio);
+          gl.uniform1f(u.u_opacity, 0.52 * t.opacity * opMul);
+          gl.uniform1f(u.u_base, BASE_ALPHA * 0.8);
+          gl.uniform1f(u.u_core, 0.0);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, r.vertexCount);
+        }
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        gl.uniform1f(u.u_width, 1.7 * ratio);
+        gl.uniform1f(u.u_width, (currentQuality() === 'ultra' ? 2.4 : 1.7) * ratio);
         gl.uniform1f(u.u_opacity, t.opacity * opMul);
-        gl.uniform1f(u.u_base, BASE_ALPHA * 1.6);
+        gl.uniform1f(u.u_base, BASE_ALPHA * 1.8);
         gl.uniform1f(u.u_core, 1.0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, r.vertexCount);
 
@@ -2238,6 +2242,7 @@
 
   function applyMood() {
     if (!state.map) return;
+    if (currentQuality() === 'ultra') return; // Skip sky/fog shader on Ultra-Perf for max tablet FPS
     var m = MOODS[state.prefs.mood] || MOODS.neon;
     if (typeof state.map.setSky === 'function') {
       try {
@@ -2313,10 +2318,17 @@
       : (groundElevation([targetLng, targetLat]) * ex);
 
     var finished = false;
-    function finish() {
+    var startedAt = performance.now();
+    function finish(fromTimer) {
       if (finished || myToken !== state.flyToken) return;
+      // Guard against any stale moveend fired while previous easeTo was being replaced!
+      if (!fromTimer && (performance.now() - startedAt) < Math.min(250, dur * 0.4)) return;
       finished = true;
       if (state.glideTimer) { clearTimeout(state.glideTimer); state.glideTimer = null; }
+      if (state.map && state._glideMoveEnd) {
+        try { state.map.off('moveend', state._glideMoveEnd); } catch (_) {}
+        state._glideMoveEnd = null;
+      }
       state.isFlying = false;
       if (typeof onDone === 'function') onDone(performance.now());
     }
@@ -2335,9 +2347,14 @@
     };
     if (isFinite(endElev) && endElev > 0) opts.elevation = endElev;
 
-    state.map.once('moveend', finish);
-    state.glideTimer = setTimeout(finish, dur + 250);
+    // CRITICAL: start easeTo() FIRST so replacing a running sweep doesn't fire our moveend listener prematurely!
+    if (state.map && state._glideMoveEnd) {
+      try { state.map.off('moveend', state._glideMoveEnd); } catch (_) {}
+    }
     state.map.easeTo(opts);
+    state._glideMoveEnd = function () { finish(false); };
+    state.map.on('moveend', state._glideMoveEnd);
+    state.glideTimer = setTimeout(function () { finish(true); }, dur + 220);
   }
 
   function flyToNode(node, fromTour, onArrived) {
@@ -2696,8 +2713,8 @@
         encoding: 'terrarium'
       });
     }
-    // On Dark vector basemap ONLY: use a SEPARATE raster-dem source for hillshade (zero terrain flicker + deep alpine relief!)
-    if (state.prefs.basemap === 'dark') {
+    // On Dark vector basemap ONLY (skip on Ultra-Perf): use a SEPARATE raster-dem source for hillshade
+    if (state.prefs.basemap === 'dark' && currentQuality() !== 'ultra') {
       if (!state.map.getSource('cs3d-hillshade-dem')) {
         state.map.addSource('cs3d-hillshade-dem', {
           type: 'raster-dem',
@@ -3654,6 +3671,14 @@
     state.tvPollTimer = setInterval(pollTvPackets, 4500);
     // Idle fallback if no 3+ hop packet arrives within 6s -> start exploring repeaters right away!
     state.tvIdleTimer = setTimeout(nextTvSummit, 6000);
+    // Watchdog: ensure TV mode NEVER stalls permanently if a timer/event was interrupted
+    state.tvWatchdog = setInterval(function () {
+      if (!state.tvActive || !state.active || state.isFlying || document.hidden) return;
+      if (Date.now() > state.tvNextReadyAt + 7000) {
+        if (state.tvQueue.length) processTvQueue();
+        else nextTvSummit();
+      }
+    }, 8000);
   }
 
   function stopTvMode() {
@@ -3661,6 +3686,7 @@
     state.tvActive = false;
     window.removeEventListener('pointermove', wakeTvUi);
     window.removeEventListener('touchstart', wakeTvUi);
+    if (state.tvWatchdog) { clearInterval(state.tvWatchdog); state.tvWatchdog = null; }
     if (state.tvHideUiTimer) { clearTimeout(state.tvHideUiTimer); state.tvHideUiTimer = null; }
     if (state.tvClockTimer) { clearInterval(state.tvClockTimer); state.tvClockTimer = null; }
     if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
@@ -3971,6 +3997,7 @@
     state.host = host;
     if (page !== '3d' && host && host.classList) host.classList.add('cs3d-active');
     document.body.classList.add('cs3d-fullscreen');
+    document.body.classList.toggle('cs3d-ultra', currentQuality() === 'ultra');
 
     var stage = document.createElement('div');
     stage.className = 'cs3d-stage';
@@ -4126,7 +4153,7 @@
     disconnectLiveFeed();
     if (state.map) { try { state.map.remove(); } catch (_) {} }
     if (state.stage) state.stage.remove();
-    document.body.classList.remove('cs3d-fullscreen');
+    document.body.classList.remove('cs3d-fullscreen', 'cs3d-ultra');
     if (state.host && state.page !== '3d') {
       state.host.classList.remove('cs3d-active');
       var option = pickerFor(state.host) && pickerFor(state.host).querySelector('.cs3d-option');
