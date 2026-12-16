@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.5';
+  var BRIDGE_VERSION = '2026-12-16.6';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -50,7 +50,7 @@
       tiles: [TERRAIN_TILES],
       tileSize: 256,
       minzoom: 0,
-      maxzoom: 14,
+      maxzoom: 12,
       encoding: 'terrarium'
     };
     sources[sourceId] = {
@@ -66,8 +66,7 @@
       sources: sources,
       terrain: { source: 'cs3d-terrain', exaggeration: exaggeration },
       layers: [
-        { id: sourceId + '-layer', type: 'raster', source: sourceId },
-        { id: 'cs3d-hillshade', type: 'hillshade', source: 'cs3d-terrain', paint: { 'hillshade-exaggeration': 0.25 } }
+        { id: sourceId + '-layer', type: 'raster', source: sourceId }
       ]
     };
   }
@@ -1113,8 +1112,30 @@
       }
     }
 
-    var useCoreResolver = Boolean(window.HopResolver && typeof HopResolver.ready === 'function' && HopResolver.ready());
-    if (useCoreResolver && Array.isArray(hops) && hops.length) {
+    // 1. Prefer CoreScope's server-resolved full 64-char pubkey path if present!
+    var srvResolved = Array.isArray(pkt.resolved_path) ? pkt.resolved_path : null;
+    if (srvResolved && srvResolved.length) {
+      for (var ri = 0; ri < srvResolved.length; ri++) {
+        var rpk = srvResolved[ri];
+        var hitC = null, hitName = '';
+        if (rpk) {
+          hitC = nodeCoord(rpk, null);
+          var rnd = state.nodes.get(rpk) || state.nodes.get(String(rpk).toLowerCase());
+          hitName = (rnd && rnd.name) || String(rpk).slice(0, 8);
+        } else if (Array.isArray(hops) && hops[ri]) {
+          var refR = coords.length ? coords[coords.length - 1] : [14.3, 46.7];
+          var locH = resolveHopLocal(hops[ri], refR);
+          if (locH) { hitC = locH.coord; hitName = locH.name; }
+        }
+        if (hitC) {
+          var lastR = coords[coords.length - 1];
+          if (!lastR || lastR[0] !== hitC[0] || lastR[1] !== hitC[1]) {
+            coords.push(hitC);
+            names.push(hitName);
+          }
+        }
+      }
+    } else if (Boolean(window.HopResolver && typeof HopResolver.ready === 'function' && HopResolver.ready()) && Array.isArray(hops) && hops.length) {
       try { resolved = typeof window.getResolvedPath === 'function' ? getResolvedPath(pkt) : pkt._parsedResolvedPath; } catch (_) {}
       var map = null;
       try {
@@ -1163,6 +1184,7 @@
     return {
       coords: coords,
       names: names,
+      hopsCount: Array.isArray(hops) ? hops.length : Math.max(0, coords.length - 1),
       hex: typeColor(typeName),
       key: (pkt.hash || pkt.id || '') + '|' + (Array.isArray(hops) ? hops.join(',') : '')
     };
@@ -1184,10 +1206,14 @@
   function addRoute(pkt) {
     if (!state.prefs.arcsEnabled || document.hidden) return false;
     var route = routeFor(pkt);
+    var typeName = packetType(pkt);
     if (!route) {
-      senderPulse(pkt);
-      if (state.tvActive) onTvLivePacket(pkt, null);
+      if (!state.tvActive) senderPulse(pkt);
       return false;
+    }
+    // In Panorama TV mode: ONLY show & track impressive 3+ hop routes (no ANON_REQ / local observer noise!)
+    if (state.tvActive) {
+      if (typeName === 'ANON_REQ' || route.hopsCount < 3 || route.coords.length < 3) return false;
     }
     var now = performance.now();
     if (state.routeSeen.has(route.key) && now - state.routeSeen.get(route.key) < 15000) return false;
@@ -1196,6 +1222,7 @@
     route.rgb = hexRgb(route.hex);
     route.born = now;
     route.pulsed = -1;
+    if (state.tvActive) route.holdMs = 9000;
     buildArcGeometry(route);
     state.routes.push(route);
     if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
@@ -1278,10 +1305,11 @@
   ].join('\n');
 
   function routeTiming(r, now) {
+    var hold = r.holdMs || HOLD_MS;
     var travel = HOP_MS * r.segments, age = now - r.born;
     var head = Math.min(r.segments, (age / travel) * r.segments);
-    var opacity = age < travel + HOLD_MS ? 1 : Math.max(0, 1 - (age - travel - HOLD_MS) / FADE_MS);
-    return { head: head, opacity: opacity, done: age > travel + HOLD_MS + FADE_MS };
+    var opacity = age < travel + hold ? 1 : Math.max(0, 1 - (age - travel - hold) / FADE_MS);
+    return { head: head, opacity: opacity, done: age > travel + hold + FADE_MS };
   }
 
   var arcLayer = {
@@ -2550,16 +2578,8 @@
         tiles: [TERRAIN_TILES],
         tileSize: 256,
         minzoom: 0,
-        maxzoom: 14,
+        maxzoom: 12,
         encoding: 'terrarium'
-      });
-    }
-    if (!state.map.getLayer('cs3d-hillshade')) {
-      state.map.addLayer({
-        id: 'cs3d-hillshade',
-        type: 'hillshade',
-        source: 'cs3d-terrain',
-        paint: { 'hillshade-exaggeration': 0.35 }
       });
     }
 
@@ -2966,7 +2986,7 @@
     var a = state.tvAudio;
     var btn = state.tvEl.querySelector('[data-cs3d-tv-audio-toggle]');
     if (btn) {
-      btn.textContent = a.playing ? (a.mode === 'synth' ? '🎵 Ambient AN' : (a.mode === 'radio' ? '📻 Radio AN' : '🎧 Stream AN')) : '🔇 Musik';
+      btn.textContent = a.playing ? (a.mode === 'synth' ? '🎵 Ambient AN' : (a.mode === 'radio' ? '📻 Radio AN' : '🎧 Stream AN')) : '🎵 Musik';
       btn.classList.toggle('active', a.playing);
     }
     state.tvEl.querySelectorAll('[data-cs3d-tv-src]').forEach(function (b) {
@@ -3035,39 +3055,39 @@
   }
 
   function onTvLivePacket(pkt, route) {
-    if (!state.tvActive || !pkt) return;
+    if (!state.tvActive || !pkt || !route || route.coords.length < 3) return;
+    var typeName = packetType(pkt);
+    if (typeName === 'ANON_REQ' || route.hopsCount < 3) return;
+
     var nowMs = Date.now();
     state.tvPktTimes.push(nowMs);
     updateTvClockAndStats();
 
-    var typeName = packetType(pkt);
     var color = typeColor(typeName);
     var payload = packetPayload(pkt);
-    var sender = payload.name || payload.sender || payload.senderName || '';
-    if (!sender && payload.pubKey) {
-      var sn = state.nodes.get(payload.pubKey) || state.nodes.get(String(payload.pubKey).toLowerCase());
-      if (sn && sn.name) sender = sn.name;
-    }
-    var hopNames = (route && Array.isArray(route.names) && route.names.length) ? route.names.slice() : [];
+    var hopNames = (Array.isArray(route.names) && route.names.length) ? route.names.slice() : [];
     var totalKm = 0;
-    if (route && route.coords && route.coords.length >= 2) {
-      for (var i = 0; i < route.coords.length; i++) {
-        if (i > 0) totalKm += haversine(route.coords[i - 1], route.coords[i]) / 1000;
-        if (!hopNames.length) {
-          var nm = resolveNodeNameNear(route.coords[i]);
-          if (nm && hopNames[hopNames.length - 1] !== nm) hopNames.push(nm);
-        }
+    var minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity;
+    for (var i = 0; i < route.coords.length; i++) {
+      var pt = route.coords[i];
+      if (pt[0] < minLng) minLng = pt[0];
+      if (pt[0] > maxLng) maxLng = pt[0];
+      if (pt[1] < minLat) minLat = pt[1];
+      if (pt[1] > maxLat) maxLat = pt[1];
+      if (i > 0) totalKm += haversine(route.coords[i - 1], pt) / 1000;
+      if (!hopNames.length) {
+        var nm = resolveNodeNameNear(pt);
+        if (nm && hopNames[hopNames.length - 1] !== nm) hopNames.push(nm);
       }
     }
-    var title = sender || (hopNames[0] || pkt.observer_name || 'Mesh-Node');
-    if (hopNames.length >= 2) {
-      title = hopNames.slice(0, 4).join(' → ');
-    }
+    var title = hopNames.length > 4
+      ? (hopNames[0] + ' → ' + hopNames[1] + ' → … → ' + hopNames[hopNames.length - 1])
+      : (hopNames.join(' → ') || 'Multi-Hop Route');
+
     var metaParts = [];
-    if (route && route.coords && route.coords.length >= 2) {
-      metaParts.push((route.coords.length - 1) + (route.coords.length === 2 ? ' Hop' : ' Hops'));
-      if (totalKm > 0.2) metaParts.push(totalKm.toFixed(1) + ' km');
-    }
+    metaParts.push(route.hopsCount + ' Hops');
+    if (totalKm > 0.2) metaParts.push(totalKm.toFixed(1) + ' km');
+    if (pkt.scope_name) metaParts.push(pkt.scope_name);
     var snr = pkt.snr != null ? pkt.snr : pkt.rxSnr;
     var rssi = pkt.rssi != null ? pkt.rssi : pkt.rxRssi;
     if (snr != null && isFinite(snr)) metaParts.push('SNR ' + Number(snr).toFixed(1) + ' dB');
@@ -3075,69 +3095,58 @@
 
     var msgRaw = '';
     if (typeName === 'GRP_TXT' || typeName === 'TXT_MSG') {
-      msgRaw = String(payload.text || payload.message || payload.body || (pkt.decoded && pkt.decoded.text) || '').trim();
+      var dec = payload.decrypted || {};
+      var txt = dec.message || dec.text || payload.text || payload.message || payload.body || (pkt.decoded && pkt.decoded.text) || '';
+      var from = dec.sender || payload.sender || '';
+      msgRaw = (from && txt) ? (from + ': ' + txt) : String(txt || '').trim();
       if (msgRaw.length > 140) msgRaw = msgRaw.slice(0, 137) + '…';
     }
 
     setTvLowerThird(typeName, color, title, metaParts.join(' · '), msgRaw);
-    var tickEntry = '[' + typeName + '] ' + title + (totalKm > 0.2 ? (' (' + totalKm.toFixed(1) + ' km)') : '');
+    var tickEntry = '[' + typeName + '] ' + title + ' (' + route.hopsCount + ' Hops · ' + totalKm.toFixed(0) + ' km)';
     state.tvTickerItems.unshift(tickEntry);
     if (state.tvTickerItems.length > 8) state.tvTickerItems.pop();
     updateTvTicker();
 
-    // Auto-Director: truly follow live packet routes across the mountains (8s cooldown)
-    if (nowMs - state.tvLastFollowTs > 8000 && !state.isFlying) {
-      if (route && route.coords && route.coords.length >= 2) {
-        state.tvLastFollowTs = nowMs;
-        if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
-        var a = route.coords[0];
-        var b = route.coords[route.coords.length - 1];
-        var z = totalKm < 12 ? 12.2 : (totalKm < 40 ? 11.4 : 10.5);
-        // Compute camera bearing looking roughly along the packet route!
-        var routeBearing = Math.atan2(b[0] - a[0], b[1] - a[1]) * 180 / Math.PI;
-        prewarmPointTiles(b, state.prefs.basemap);
-        stopOrbit();
-        // Smoothly glide along the route from start toward destination!
-        glideTo(b[0], b[1], z, 72, routeBearing, 3400, function (endTs) {
-          if (!state.tvActive) return;
-          startOrbit(endTs);
-          state.tvIdleTimer = setTimeout(nextTvSummit, 24000);
-        }, true);
-      } else {
-        var singleCoord = coordinates(payload) || (pkt.observer_id && nodeCoord(pkt.observer_id, null));
-        if (singleCoord) {
-          state.tvLastFollowTs = nowMs;
-          if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
-          prewarmPointTiles(singleCoord, state.prefs.basemap);
-          stopOrbit();
-          glideTo(singleCoord[0], singleCoord[1], 12.4, 73, state.map.getBearing(), 3000, function (endTs) {
-            if (!state.tvActive) return;
-            startOrbit(endTs);
-            state.tvIdleTimer = setTimeout(nextTvSummit, 24000);
-          }, true);
-        }
-      }
+    // Auto-Director: frame the ENTIRE multi-hop path (even Slovakia/Slovenia/Vienna!), higher & more top-down for long routes!
+    if (nowMs - state.tvLastFollowTs > 9500 && !state.isFlying) {
+      state.tvLastFollowTs = nowMs;
+      if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
+      var midLng = (minLng + maxLng) / 2;
+      var midLat = (minLat + maxLat) / 2;
+      var spanKm = haversine([minLng, minLat], [maxLng, maxLat]) / 1000;
+      var z, pitch;
+      if (spanKm < 35) { z = 11.4; pitch = 60; }
+      else if (spanKm < 90) { z = 10.0; pitch = 54; }
+      else if (spanKm < 180) { z = 8.9; pitch = 48; }
+      else { z = 7.9; pitch = 42; }
+      stopOrbit();
+      glideTo(midLng, midLat, z, pitch, state.map.getBearing(), 3200, function (endTs) {
+        if (!state.tvActive) return;
+        startOrbit(endTs);
+        state.tvIdleTimer = setTimeout(nextTvSummit, 24000);
+      }, true);
     }
   }
 
   async function pollTvPackets() {
     if (!state.tvActive || !state.active || document.hidden) return;
     try {
-      var res = await fetch('/api/packets?limit=8', { credentials: 'same-origin' });
+      var res = await fetch('/api/packets?limit=25', { credentials: 'same-origin' });
       if (!res.ok) return;
       var body = await res.json();
       var list = Array.isArray(body && body.packets) ? body.packets : [];
-      // Process oldest-to-newest among unseen packets
       var fresh = [];
       for (var i = list.length - 1; i >= 0; i--) {
         var p = list[i];
         var h = p && (p.hash || p.id);
         if (!h || state.tvSeenHashes.has(h)) continue;
         state.tvSeenHashes.add(h);
+        var hops = Array.isArray(p._parsedPath) ? p._parsedPath : [];
+        if (hops.length < 3 || packetType(p) === 'ANON_REQ') continue;
         fresh.push(p);
       }
-      if (state.tvSeenHashes.size > 300) state.tvSeenHashes.clear();
-      // Only feed the most recent 2 unseen packets per poll so camera tracks live traffic smoothly
+      if (state.tvSeenHashes.size > 400) state.tvSeenHashes.clear();
       fresh.slice(-2).forEach(function (p) {
         try { addRoute(p); } catch (_) {}
       });
@@ -3253,6 +3262,18 @@
     updateTvAudioUi();
   }
 
+  function wakeTvUi() {
+    if (!state.tvActive) return;
+    document.body.classList.remove('cs3d-tv-idle-ui');
+    if (state.tvHideUiTimer) clearTimeout(state.tvHideUiTimer);
+    state.tvHideUiTimer = setTimeout(function () {
+      if (!state.tvActive) return;
+      var panel = state.tvEl && state.tvEl.querySelector('[data-cs3d-tv-music-panel]');
+      if (panel && panel.classList.contains('open')) return;
+      document.body.classList.add('cs3d-tv-idle-ui');
+    }, 4200);
+  }
+
   function startTvMode() {
     if (!state.active || !state.map || state.tvActive) return;
     stopTour();
@@ -3268,17 +3289,23 @@
     updateTvClockAndStats();
     updateTvTicker();
     state.tvClockTimer = setInterval(updateTvClockAndStats, 1000);
-    // Start live packet poller immediately so Panorama TV follows real packets even on standalone #/3d!
-    setTvLowerThird('PANORAMA', '#8b5cf6', '📡 Verbinde mit Live-Mesh…', 'Suche aktuelles Paket in Kärnten', '');
+    window.addEventListener('pointermove', wakeTvUi);
+    window.addEventListener('touchstart', wakeTvUi, { passive: true });
+    wakeTvUi();
+    // Start live packet poller immediately (3+ hops only!)
+    setTvLowerThird('PANORAMA', '#8b5cf6', '📡 Warte auf 3+ Hop Live-Pakete…', 'Verfolgt automatisch weite Multi-Hop-Routen', '');
     pollTvPackets();
     state.tvPollTimer = setInterval(pollTvPackets, 4500);
-    // Idle fallback only if no packet arrives within 10s
-    state.tvIdleTimer = setTimeout(nextTvSummit, 10000);
+    // Idle fallback only if no 3+ hop packet arrives within 12s
+    state.tvIdleTimer = setTimeout(nextTvSummit, 12000);
   }
 
   function stopTvMode() {
     if (!state.tvActive) return;
     state.tvActive = false;
+    window.removeEventListener('pointermove', wakeTvUi);
+    window.removeEventListener('touchstart', wakeTvUi);
+    if (state.tvHideUiTimer) { clearTimeout(state.tvHideUiTimer); state.tvHideUiTimer = null; }
     if (state.tvClockTimer) { clearInterval(state.tvClockTimer); state.tvClockTimer = null; }
     if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
     if (state.tvPollTimer) { clearInterval(state.tvPollTimer); state.tvPollTimer = null; }
@@ -3286,7 +3313,7 @@
     stopGlide(true);
     stopOrbit();
     if (state.tvEl) { state.tvEl.remove(); state.tvEl = null; }
-    document.body.classList.remove('cs3d-tv');
+    document.body.classList.remove('cs3d-tv', 'cs3d-tv-idle-ui');
   }
 
   function buildDock(parent) {
@@ -3636,9 +3663,9 @@
         style: initialStyle,
         center: [view.lng, view.lat],
         zoom: Math.max(view.zoom, 10.2),
-        pitch: 70,
+        pitch: 66,
         bearing: -18,
-        maxPitch: 85,
+        maxPitch: 78,
         touchPitch: true,
         touchZoomRotate: true,
         dragRotate: true,
