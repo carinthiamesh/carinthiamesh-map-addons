@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.6';
+  var BRIDGE_VERSION = '2026-12-16.7';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -191,6 +191,9 @@
     tvIdleTimer: null,
     tvPollTimer: null,
     tvSeenHashes: new Set(),
+    tvStageMap: new Map(),
+    tvQueue: [],
+    tvQueueTimer: null,
     tvLastFollowTs: 0,
     tvPktTimes: [],
     tvTickerItems: [],
@@ -1211,9 +1214,11 @@
       if (!state.tvActive) senderPulse(pkt);
       return false;
     }
-    // In Panorama TV mode: ONLY show & track impressive 3+ hop routes (no ANON_REQ / local observer noise!)
+    // In Panorama TV mode: ONLY accept 3+ hop routes, wait until all repeaters report it, then play ONLY once camera is in position!
     if (state.tvActive) {
       if (typeName === 'ANON_REQ' || route.hopsCount < 3 || route.coords.length < 3) return false;
+      stageTvRoute(pkt, route);
+      return true;
     }
     var now = performance.now();
     if (state.routeSeen.has(route.key) && now - state.routeSeen.get(route.key) < 15000) return false;
@@ -1222,12 +1227,10 @@
     route.rgb = hexRgb(route.hex);
     route.born = now;
     route.pulsed = -1;
-    if (state.tvActive) route.holdMs = 9000;
     buildArcGeometry(route);
     state.routes.push(route);
     if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
     startAnimation();
-    if (state.tvActive) onTvLivePacket(pkt, route);
     return true;
   }
 
@@ -3054,12 +3057,55 @@
     return best;
   }
 
-  function onTvLivePacket(pkt, route) {
+  // Stage incoming 3+ hop packets for 2.6s so late repeater/observer reports complete the full path before playback
+  function stageTvRoute(pkt, route) {
+    if (!state.tvActive || !pkt || !route) return;
+    var hashKey = String(pkt.hash || pkt.id || route.key);
+    var existing = state.tvStageMap.get(hashKey);
+    if (existing) {
+      // Keep the observation with the longest/most complete hop chain
+      if (route.coords.length > existing.route.coords.length || route.hopsCount > existing.route.hopsCount) {
+        existing.pkt = pkt;
+        existing.route = route;
+      }
+      return;
+    }
+    var entry = { pkt: pkt, route: route, timer: null };
+    entry.timer = setTimeout(function () {
+      state.tvStageMap.delete(hashKey);
+      if (!state.tvActive) return;
+      state.tvQueue.push({ pkt: entry.pkt, route: entry.route });
+      if (state.tvQueue.length > 4) state.tvQueue.shift();
+      processTvQueue();
+    }, 2600);
+    state.tvStageMap.set(hashKey, entry);
+  }
+
+  function processTvQueue() {
+    if (!state.tvActive || !state.map || !state.tvQueue.length) return;
+    if (state.isFlying) {
+      if (!state.tvQueueTimer) state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, 600);
+      return;
+    }
+    var nowMs = Date.now();
+    var waitLeft = 9500 - (nowMs - state.tvLastFollowTs);
+    if (waitLeft > 0) {
+      if (!state.tvQueueTimer) state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, waitLeft + 80);
+      return;
+    }
+    // Always play the freshest complete multi-hop route
+    var item = state.tvQueue.pop();
+    state.tvQueue = [];
+    if (item) playTvChoreographedRoute(item.pkt, item.route);
+  }
+
+  function playTvChoreographedRoute(pkt, route) {
     if (!state.tvActive || !pkt || !route || route.coords.length < 3) return;
     var typeName = packetType(pkt);
     if (typeName === 'ANON_REQ' || route.hopsCount < 3) return;
 
     var nowMs = Date.now();
+    state.tvLastFollowTs = nowMs;
     state.tvPktTimes.push(nowMs);
     updateTvClockAndStats();
 
@@ -3108,25 +3154,33 @@
     if (state.tvTickerItems.length > 8) state.tvTickerItems.pop();
     updateTvTicker();
 
-    // Auto-Director: frame the ENTIRE multi-hop path (even Slovakia/Slovenia/Vienna!), higher & more top-down for long routes!
-    if (nowMs - state.tvLastFollowTs > 9500 && !state.isFlying) {
-      state.tvLastFollowTs = nowMs;
-      if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
-      var midLng = (minLng + maxLng) / 2;
-      var midLat = (minLat + maxLat) / 2;
-      var spanKm = haversine([minLng, minLat], [maxLng, maxLat]) / 1000;
-      var z, pitch;
-      if (spanKm < 35) { z = 11.4; pitch = 60; }
-      else if (spanKm < 90) { z = 10.0; pitch = 54; }
-      else if (spanKm < 180) { z = 8.9; pitch = 48; }
-      else { z = 7.9; pitch = 42; }
-      stopOrbit();
-      glideTo(midLng, midLat, z, pitch, state.map.getBearing(), 3200, function (endTs) {
-        if (!state.tvActive) return;
-        startOrbit(endTs);
-        state.tvIdleTimer = setTimeout(nextTvSummit, 24000);
-      }, true);
-    }
+    // Step 1: Glide camera into optimal full-route overview position FIRST
+    if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
+    var midLng = (minLng + maxLng) / 2;
+    var midLat = (minLat + maxLat) / 2;
+    var spanKm = haversine([minLng, minLat], [maxLng, maxLat]) / 1000;
+    var z, pitch;
+    if (spanKm < 35) { z = 11.4; pitch = 60; }
+    else if (spanKm < 90) { z = 10.0; pitch = 54; }
+    else if (spanKm < 180) { z = 8.9; pitch = 48; }
+    else { z = 7.9; pitch = 42; }
+
+    stopOrbit();
+    glideTo(midLng, midLat, z, pitch, state.map.getBearing(), 2800, function (endTs) {
+      if (!state.tvActive || !state.active) return;
+      // Step 2: Camera is now in position -> launch the complete 3D hop-by-hop arc right before our eyes!
+      route.rgb = hexRgb(route.hex);
+      route.born = performance.now();
+      route.pulsed = -1;
+      route.holdMs = 7500;
+      buildArcGeometry(route);
+      state.routes.push(route);
+      if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
+      startAnimation();
+      startOrbit(endTs);
+      state.tvIdleTimer = setTimeout(nextTvSummit, 24000);
+      setTimeout(processTvQueue, 9600);
+    }, true);
   }
 
   async function pollTvPackets() {
@@ -3309,6 +3363,10 @@
     if (state.tvClockTimer) { clearInterval(state.tvClockTimer); state.tvClockTimer = null; }
     if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
     if (state.tvPollTimer) { clearInterval(state.tvPollTimer); state.tvPollTimer = null; }
+    if (state.tvQueueTimer) { clearTimeout(state.tvQueueTimer); state.tvQueueTimer = null; }
+    state.tvStageMap.forEach(function (e) { if (e && e.timer) clearTimeout(e.timer); });
+    state.tvStageMap.clear();
+    state.tvQueue = [];
     stopTvAudio();
     stopGlide(true);
     stopOrbit();
