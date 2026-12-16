@@ -1328,3 +1328,81 @@ body.cs3d-tv-idle-ui .cs3d-stage {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ---- 3D Pinned Summit Callout & Flying Packet Tag ---------------------- */
+.cs3d-3d-callout {
+  padding: 7px 12px;
+  border-radius: 12px;
+  background: rgba(13, 11, 34, 0.84);
+  border: 1px solid rgba(167, 139, 250, 0.55);
+  backdrop-filter: blur(10px);
+  color: #f8fafc;
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  white-space: nowrap;
+  position: relative;
+}
+.cs3d-3d-callout::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -6px;
+  width: 10px;
+  height: 10px;
+  background: rgba(13, 11, 34, 0.9);
+  border-right: 1px solid rgba(167, 139, 250, 0.55);
+  border-bottom: 1px solid rgba(167, 139, 250, 0.55);
+  transform: translateX(-50%) rotate(45deg);
+}
+.cs3d-3d-callout-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #ffffff;
+}
+.cs3d-3d-callout-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.cs3d-tv-pkt-tag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 22;
+  padding: 5px 10px;
+  border-radius: 10px;
+  background: rgba(12, 10, 32, 0.86);
+  border: 1px solid rgba(125, 211, 252, 0.55);
+  backdrop-filter: blur(8px);
+  color: #f8fafc;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.48);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+  transition: opacity 0.15s linear;
+}
+.cs3d-pkt-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid #38bdf8;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+.cs3d-pkt-quote {
+  margin-top: 3px;
+  font-size: 11px;
+  font-style: italic;
+  color: #bae6fd;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

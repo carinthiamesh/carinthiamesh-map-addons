@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.15';
+  var BRIDGE_VERSION = '2026-12-16.16';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -200,6 +200,9 @@
     tvSweepDir: 1,
     tvRoutesSinceSummit: 0,
     tvNextReadyAt: 0,
+    tvSummitMarker: null,
+    tvPktTagEl: null,
+    tvFeaturedRoute: null,
     tvLastFollowTs: 0,
     tvPktTimes: [],
     tvTickerItems: [],
@@ -756,61 +759,53 @@
     }
   }
 
-  // Procedural 3D radio tower (bright metallic mast + glowing beacon diamond on top)
-  function pushTower(out, base, rad, h, beaconRgb, isRepeater, isFocused) {
+  // Sleek Zoom-LOD 3D Light-Pins (far: crisp glowing light-crystal; near: ultra-slim antenna needle + beacon, NO chunky base square!)
+  function pushTower(out, base, rad, h, beaconRgb, isRepeater, isFocused, zoom) {
     var x = base[0], y = base[1], z = base[2];
+    var closeLod = (zoom == null || zoom >= 11.2);
+    var bcHi = [Math.min(1, beaconRgb[0] + 0.28), Math.min(1, beaconRgb[1] + 0.28), Math.min(1, beaconRgb[2] + 0.28), 1.0];
+    var bcLo = [Math.min(1, beaconRgb[0] * 0.88 + 0.08), Math.min(1, beaconRgb[1] * 0.88 + 0.08), Math.min(1, beaconRgb[2] * 0.88 + 0.08), 0.96];
+
     if (isRepeater) {
-      var scale = isFocused ? 1.45 : 1.0;
-      var r = rad * scale;
-      var mh = h * scale;
-      var mastDark = isFocused ? [0.55, 0.62, 0.85, 0.98] : [0.42, 0.47, 0.64, 0.96];
-      var mastLight = isFocused ? [0.90, 0.94, 1.0, 0.98] : [0.76, 0.80, 0.92, 0.96];
-      var top = [x, y, z + mh];
-      var c0 = [x - r, y - r, z];
-      var c1 = [x + r, y - r, z];
-      var c2 = [x + r, y + r, z];
-      var c3 = [x - r, y + r, z];
-      pushTri(out, c0, c1, top, mastLight);
-      pushTri(out, c1, c2, top, mastDark);
-      pushTri(out, c2, c3, top, mastLight);
-      pushTri(out, c3, c0, top, mastDark);
-
-      // Subtle glowing base collar on summit
-      var bPad = r * 1.45;
-      var baseCol = [beaconRgb[0], beaconRgb[1], beaconRgb[2], isFocused ? 0.65 : 0.35];
-      pushQuad(out,
-        [x - bPad, y - bPad, z + r * 0.12],
-        [x + bPad, y - bPad, z + r * 0.12],
-        [x + bPad, y + bPad, z + r * 0.12],
-        [x - bPad, y + bPad, z + r * 0.12],
-        baseCol
-      );
-
-      // High-contrast glowing beacon octahedron at mast tip
-      var br = r * 1.35;
-      var bz = z + mh + br * 0.65;
-      var bt = [x, y, bz + br * 1.25];
-      var bb = [x, y, bz - br * 1.0];
-      var b0 = [x - br, y, bz], b1 = [x, y - br, bz], b2 = [x + br, y, bz], b3 = [x, y + br, bz];
-      var bcHi = [Math.min(1, beaconRgb[0] + 0.25), Math.min(1, beaconRgb[1] + 0.25), Math.min(1, beaconRgb[2] + 0.25), 1.0];
-      var bcLo = [Math.min(1, beaconRgb[0] * 0.9 + 0.08), Math.min(1, beaconRgb[1] * 0.9 + 0.08), Math.min(1, beaconRgb[2] * 0.9 + 0.08), 1.0];
-      pushTri(out, b0, b1, bt, bcHi); pushTri(out, b1, b2, bt, bcLo);
-      pushTri(out, b2, b3, bt, bcHi); pushTri(out, b3, b0, bt, bcLo);
-      pushTri(out, b1, b0, bb, bcLo); pushTri(out, b2, b1, bb, bcHi);
-      pushTri(out, b3, b2, bb, bcLo); pushTri(out, b0, b3, bb, bcHi);
-    } else {
-      // Compact 3D diamond pin for companion / room / sensor
-      var pr = rad * 0.92;
-      var pz = z + h * 0.52;
-      var pt = [x, y, pz + pr * 1.4];
-      var pb = [x, y, z];
+      var scale = isFocused ? 1.4 : 1.0;
+      if (closeLod) {
+        // Ultra-slim metallic antenna needle (no chunky pyramid, no ground square)
+        var nr = rad * 0.34 * scale;
+        var mh = h * 0.92 * scale;
+        var mastCol = isFocused ? [0.88, 0.92, 1.0, 0.95] : [0.72, 0.77, 0.90, 0.88];
+        var top = [x, y, z + mh];
+        pushTri(out, [x - nr, y, z], [x + nr, y, z], top, mastCol);
+        pushTri(out, [x, y - nr, z], [x, y + nr, z], top, mastCol);
+        // Crisp glowing beacon diamond at tip
+        var br = rad * 0.92 * scale;
+        var bz = z + mh + br * 0.55;
+        var bt = [x, y, bz + br * 1.25], bb = [x, y, bz - br * 1.0];
+        var b0 = [x - br, y, bz], b1 = [x, y - br, bz], b2 = [x + br, y, bz], b3 = [x, y + br, bz];
+        pushTri(out, b0, b1, bt, bcHi); pushTri(out, b1, b2, bt, bcLo);
+        pushTri(out, b2, b3, bt, bcHi); pushTri(out, b3, b0, bt, bcLo);
+        pushTri(out, b1, b0, bb, bcLo); pushTri(out, b2, b1, bb, bcHi);
+        pushTri(out, b3, b2, bb, bcLo); pushTri(out, b0, b3, bb, bcHi);
+      } else {
+        // Far/Overview LOD: sleek minimalist glowing light-crystal (~10x fewer triangles, super clean!)
+        var fr = rad * 0.72 * scale;
+        var fz = z + h * 0.38;
+        var ft = [x, y, fz + fr * 1.35], fb = [x, y, fz - fr * 0.9];
+        var f0 = [x - fr, y, fz], f1 = [x, y - fr, fz], f2 = [x + fr, y, fz], f3 = [x, y + fr, fz];
+        pushTri(out, f0, f1, ft, bcHi); pushTri(out, f1, f2, ft, bcLo);
+        pushTri(out, f2, f3, ft, bcHi); pushTri(out, f3, f0, ft, bcLo);
+        pushTri(out, f1, f0, fb, bcLo); pushTri(out, f2, f1, fb, bcHi);
+        pushTri(out, f3, f2, fb, bcLo); pushTri(out, f0, f3, fb, bcHi);
+      }
+    } else if (closeLod || isFocused) {
+      // Compact sleek pin for companion / room / sensor (only shown when zoomed in so overview stays clean!)
+      var pr = rad * 0.62;
+      var pz = z + h * 0.35;
+      var pt = [x, y, pz + pr * 1.25], pb = [x, y, z];
       var p0 = [x - pr, y, pz], p1 = [x, y - pr, pz], p2 = [x + pr, y, pz], p3 = [x, y + pr, pz];
-      var cHi = [Math.min(1, beaconRgb[0] + 0.15), Math.min(1, beaconRgb[1] + 0.15), Math.min(1, beaconRgb[2] + 0.15), 0.96];
-      var cLo = [beaconRgb[0] * 0.78, beaconRgb[1] * 0.78, beaconRgb[2] * 0.78, 0.96];
-      pushTri(out, p0, p1, pt, cHi); pushTri(out, p1, p2, pt, cLo);
-      pushTri(out, p2, p3, pt, cHi); pushTri(out, p3, p0, pt, cLo);
-      pushTri(out, p1, p0, pb, cLo); pushTri(out, p2, p1, pb, cHi);
-      pushTri(out, p3, p2, pb, cLo); pushTri(out, p0, p3, pb, cHi);
+      pushTri(out, p0, p1, pt, bcHi); pushTri(out, p1, p2, pt, bcLo);
+      pushTri(out, p2, p3, pt, bcHi); pushTri(out, p3, p0, pt, bcLo);
+      pushTri(out, p1, p0, pb, bcLo); pushTri(out, p2, p1, pb, bcHi);
+      pushTri(out, p3, p2, pb, bcLo); pushTri(out, p0, p3, pb, bcHi);
     }
   }
 
@@ -911,7 +906,7 @@
         var rel = [m.x - origin[0], m.y - origin[1], m.z - origin[2]];
         var rgb = hexRgb(nodeBeaconColor(role, key, node.name, c));
         var isFocused = Boolean(state.focusedKey && key === state.focusedKey);
-        pushTower(verts, rel, towerR, towerH, rgb, role === 'repeater', isFocused);
+        pushTower(verts, rel, towerR, towerH, rgb, role === 'repeater', isFocused, zoom);
         drawn++;
       }
       state.nodes.forEach(function (node) {
@@ -1350,6 +1345,7 @@
       }
     }
     route.data = data;
+    route.pts3d = pts;
     route.vertexCount = pts.length * 2;
     route.segments = coords.length - 1;
   }
@@ -1461,7 +1457,33 @@
         gl.uniform1f(u.u_base, BASE_ALPHA * 1.6);
         gl.uniform1f(u.u_core, 1.0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, r.vertexCount);
+
+        // Update 3D floating packet callout pinned directly to the flying comet head!
+        if (r === state.tvFeaturedRoute && state.tvPktTagEl && r.pts3d && r.pts3d.length) {
+          var pts = r.pts3d;
+          var idxF = Math.min(pts.length - 1, Math.max(0, (t.head / Math.max(1, r.segments)) * (pts.length - 1)));
+          var i0 = Math.floor(idxF), i1 = Math.min(pts.length - 1, i0 + 1), fr = idxF - i0;
+          var hx = pts[i0][0] + (pts[i1][0] - pts[i0][0]) * fr;
+          var hy = pts[i0][1] + (pts[i1][1] - pts[i0][1]) * fr;
+          var hz = pts[i0][2] + (pts[i1][2] - pts[i0][2]) * fr;
+          var cx = matrix[0] * hx + matrix[4] * hy + matrix[8] * hz + matrix[12];
+          var cy = matrix[1] * hx + matrix[5] * hy + matrix[9] * hz + matrix[13];
+          var cw = matrix[3] * hx + matrix[7] * hy + matrix[11] * hz + matrix[15];
+          if (cw > 0.0001 && t.opacity > 0.05) {
+            var cssW = state.overlay ? state.overlay.clientWidth : window.innerWidth;
+            var cssH = state.overlay ? state.overlay.clientHeight : window.innerHeight;
+            var sx = (cx / cw * 0.5 + 0.5) * cssW;
+            var sy = (1 - (cy / cw * 0.5 + 0.5)) * cssH;
+            state.tvPktTagEl.style.opacity = String(Math.min(1, t.opacity).toFixed(2));
+            state.tvPktTagEl.style.transform = 'translate(-50%, -135%) translate3d(' + sx.toFixed(1) + 'px,' + sy.toFixed(1) + 'px,0)';
+          } else {
+            state.tvPktTagEl.style.opacity = '0';
+          }
+        }
       });
+      if (state.tvPktTagEl && (!state.tvFeaturedRoute || state.routes.indexOf(state.tvFeaturedRoute) === -1)) {
+        state.tvPktTagEl.style.opacity = '0';
+      }
       [at.a_pos, at.a_next, at.a_side, at.a_u].forEach(function (i) { gl.disableVertexAttribArray(i); });
       if (self.vao) gl.bindVertexArray(null);
     }
@@ -2689,19 +2711,18 @@
     if (!state.map.getSource('cs3d-nodes')) {
       state.map.addSource('cs3d-nodes', { type: 'geojson', data: featureCollection() });
     }
-    // Nearly-invisible hitbox circles so clicking 3D towers works effortlessly on desktop & touch
+    // 100% invisible click/touch hitbox (NO ugly draped circles on the mountains!)
     if (!state.map.getLayer('cs3d-node-hitbox')) {
       state.map.addLayer({
         id: 'cs3d-node-hitbox',
         type: 'circle',
         source: 'cs3d-nodes',
         paint: {
-          'circle-radius': isMobileViewport() ? 13 : 9,
-          'circle-color': ['get', 'color'],
-          'circle-opacity': 0.08,
-          'circle-stroke-color': ['get', 'color'],
-          'circle-stroke-width': 1,
-          'circle-stroke-opacity': 0.28
+          'circle-radius': isMobileViewport() ? 15 : 10,
+          'circle-color': '#ffffff',
+          'circle-opacity': 0,
+          'circle-stroke-width': 0,
+          'circle-stroke-opacity': 0
         }
       });
     }
@@ -2710,16 +2731,29 @@
         id: 'cs3d-node-labels',
         type: 'symbol',
         source: 'cs3d-nodes',
-        minzoom: 8,
+        minzoom: 9.2,
         layout: {
           'visibility': state.prefs.labelsEnabled ? 'visible' : 'none',
           'text-field': ['get', 'name'],
-          'text-size': 11,
-          'text-offset': [0, 1.2],
+          'text-size': ['interpolate', ['linear'], ['zoom'], 9.2, 9.5, 11.5, 11, 13.5, 12.5],
+          'text-padding': 12,
+          'text-offset': [0, 1.0],
           'text-anchor': 'top',
-          'text-allow-overlap': false
+          'text-allow-overlap': false,
+          'symbol-sort-key': ['case', ['==', ['get', 'role'], 'repeater'], 1, ['==', ['get', 'role'], 'room'], 2, 10]
         },
-        paint: { 'text-color': '#ffffff', 'text-halo-color': '#0f0a24', 'text-halo-width': 1.6 }
+        paint: {
+          'text-color': '#f1f5f9',
+          'text-halo-color': 'rgba(10, 8, 28, 0.9)',
+          'text-halo-width': 1.4,
+          'text-halo-blur': 1.0,
+          'text-opacity': [
+            'case',
+            ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']],
+            ['interpolate', ['linear'], ['zoom'], 9.2, 0.72, 11.2, 0.96],
+            ['interpolate', ['linear'], ['zoom'], 11.6, 0, 12.4, 0.85]
+          ]
+        }
       });
     }
 
@@ -3097,6 +3131,44 @@
     track.textContent = items.join('   •   ');
   }
 
+  function clearTvCallouts() {
+    if (state.tvSummitMarker) { try { state.tvSummitMarker.remove(); } catch (_) {} state.tvSummitMarker = null; }
+    state.tvFeaturedRoute = null;
+    if (state.tvPktTagEl) state.tvPktTagEl.style.opacity = '0';
+  }
+
+  function setTvSummitCallout(coord, title, sub) {
+    clearTvCallouts();
+    if (!state.map || !state.maplibregl || !coord) return;
+    var el = document.createElement('div');
+    el.className = 'cs3d-3d-callout';
+    el.innerHTML =
+      '<div class="cs3d-3d-callout-title">' + escHtml(title) + '</div>' +
+      (sub ? ('<div class="cs3d-3d-callout-sub">' + escHtml(sub) + '</div>') : '');
+    state.tvSummitMarker = new state.maplibregl.Marker({ element: el, anchor: 'bottom', offset: [0, -22] })
+      .setLngLat(coord)
+      .addTo(state.map);
+  }
+
+  function applyTvLabelSpotlight(dimmed) {
+    if (!state.map || !state.map.getLayer('cs3d-node-labels')) return;
+    try {
+      state.map.setPaintProperty('cs3d-node-labels', 'text-opacity', dimmed
+        ? [
+            'case',
+            ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']],
+            ['interpolate', ['linear'], ['zoom'], 9.2, 0.34, 12.0, 0.55],
+            0
+          ]
+        : [
+            'case',
+            ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']],
+            ['interpolate', ['linear'], ['zoom'], 9.2, 0.72, 11.2, 0.96],
+            ['interpolate', ['linear'], ['zoom'], 11.6, 0, 12.4, 0.85]
+          ]);
+    } catch (_) {}
+  }
+
   function setTvLowerThird(badgeText, badgeColor, titleText, subText, quoteText) {
     if (!state.tvEl) return;
     var box = state.tvEl.querySelector('[data-cs3d-tv-lower]');
@@ -3299,9 +3371,10 @@
     var targetElev = groundElevation([midLng, midLat]) || 550;
 
     // Seamless continuous-rotation easeTo() handoff (no map.stop() glitch!)
+    clearTvCallouts();
     glideTo(midLng, midLat, z, pitch, state.map.getBearing(), glideDur, function (endTs) {
       if (!state.tvActive || !state.active) return;
-      // Step 2: Camera is in position -> launch the complete 3D hop-by-hop arc + seamless continuous 1.8 deg/s drift!
+      // Step 2: Camera is in position -> launch the complete 3D hop-by-hop arc + 3D flying packet tag!
       route.rgb = hexRgb(route.hex);
       route.born = performance.now();
       route.pulsed = -1;
@@ -3310,6 +3383,14 @@
       buildArcGeometry(route);
       state.routes.push(route);
       if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
+      state.tvFeaturedRoute = route;
+      if (state.tvPktTagEl) {
+        state.tvPktTagEl.innerHTML =
+          '<span class="cs3d-pkt-pill" style="background:' + escHtml(color) + '44;border-color:' + escHtml(color) + ';">' + escHtml(typeName) + '</span> ' +
+          '<strong>' + route.hopsCount + ' Hops</strong>' +
+          (totalKm > 0.5 ? (' · ' + totalKm.toFixed(0) + ' km') : '') +
+          (msgRaw ? ('<div class="cs3d-pkt-quote">„' + escHtml(msgRaw.slice(0, 64)) + '“</div>') : '');
+      }
       startAnimation();
       startTvSweep(driftRate, endTs);
       setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 250);
@@ -3386,6 +3467,7 @@
       state.tvNextReadyAt = Date.now() + 11500;
       glideTo(coord[0], coord[1], 12.2, 62, state.map.getBearing(), 3200, function (endTs) {
         if (!state.tvActive) return;
+        setTvSummitCallout(coord, '🏔 ' + (node.name || key.slice(0, 10)), sub.join(' · '));
         startTvSweep(driftRate, endTs);
         setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 180);
         state.tvIdleTimer = setTimeout(nextTvSummit, 16000);
@@ -3428,6 +3510,7 @@
         '</div>' +
       '</div>' +
       '<div class="cs3d-tv-lower" data-cs3d-tv-lower></div>' +
+      '<div class="cs3d-tv-pkt-tag" data-cs3d-tv-pkt-tag></div>' +
       '<div class="cs3d-tv-ticker"><div class="cs3d-tv-ticker-track" data-cs3d-tv-ticker>🏔 CarinthiaMesh Alpen-Panorama…</div></div>';
 
     var panel = el.querySelector('[data-cs3d-tv-music-panel]');
@@ -3462,6 +3545,7 @@
 
     parent.appendChild(el);
     state.tvEl = el;
+    state.tvPktTagEl = el.querySelector('[data-cs3d-tv-pkt-tag]');
     updateTvAudioUi();
   }
 
@@ -3491,6 +3575,7 @@
     state.tvCountedHashes.clear();
     state.prefs.arcsEnabled = true;
     document.body.classList.add('cs3d-tv');
+    applyTvLabelSpotlight(true);
     buildTvUi(state.stage);
     updateTvClockAndStats();
     updateTvTicker();
@@ -3520,10 +3605,13 @@
     state.tvStageMap.forEach(function (e) { if (e && e.timer) clearTimeout(e.timer); });
     state.tvStageMap.clear();
     state.tvQueue = [];
+    clearTvCallouts();
+    applyTvLabelSpotlight(false);
     stopTvAudio();
     stopGlide(true);
     stopOrbit();
     if (state.tvEl) { state.tvEl.remove(); state.tvEl = null; }
+    state.tvPktTagEl = null;
     document.body.classList.remove('cs3d-tv', 'cs3d-tv-idle-ui');
   }
 
