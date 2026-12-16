@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.21';
+  var BRIDGE_VERSION = '2026-12-16.22';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -28,20 +28,37 @@
     return window.innerWidth <= 680;
   }
 
-  function detectDefaultLowPower() {
-    if (isMobileViewport()) return true;
+  function detectDefaultQuality() {
+    if (isMobileViewport()) return 'medium';
     var isTouchMobile = /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent || '');
-    if (!isTouchMobile) return false;
+    if (!isTouchMobile) return 'high';
     var cores = Number(navigator.hardwareConcurrency || 8);
     var mem = Number(navigator.deviceMemory || 8);
-    return (cores > 0 && cores <= 6) || (mem > 0 && mem <= 4);
+    return (cores > 0 && cores <= 6) || (mem > 0 && mem <= 4) ? 'medium' : 'high';
+  }
+
+  function currentQuality() {
+    var q = state && state.prefs && state.prefs.quality;
+    if (q === 'high' || q === 'medium' || q === 'ultra') return q;
+    return detectDefaultQuality();
   }
 
   function isLowPowerDevice() {
-    if (state && state.prefs && typeof state.prefs.lowPower === 'boolean') {
-      return state.prefs.lowPower;
-    }
-    return detectDefaultLowPower();
+    return currentQuality() !== 'high';
+  }
+
+  function targetPixelRatio() {
+    var q = currentQuality();
+    if (q === 'ultra') return 0.65;
+    if (q === 'medium') return 1.0;
+    return Math.min(window.devicePixelRatio || 1, 1.5);
+  }
+
+  function targetDemMaxZoom() {
+    var q = currentQuality();
+    if (q === 'ultra') return 11;
+    if (q === 'medium') return 12;
+    return 14;
   }
 
   var MOODS = {
@@ -66,7 +83,7 @@
       tiles: [TERRAIN_TILES],
       tileSize: 256,
       minzoom: 0,
-      maxzoom: isLowPowerDevice() ? 12 : 14,
+      maxzoom: targetDemMaxZoom(),
       encoding: 'terrarium'
     };
     sources[sourceId] = {
@@ -128,7 +145,9 @@
         arcsEnabled: (p && typeof p.arcsEnabled === 'boolean') ? p.arcsEnabled : true,
         labelsEnabled: (p && typeof p.labelsEnabled === 'boolean') ? p.labelsEnabled : true,
         schemaCheck: (p && typeof p.schemaCheck === 'boolean') ? p.schemaCheck : false,
-        lowPower: (p && typeof p.lowPower === 'boolean') ? p.lowPower : detectDefaultLowPower(),
+        quality: (p && (p.quality === 'high' || p.quality === 'medium' || p.quality === 'ultra'))
+          ? p.quality
+          : ((p && typeof p.lowPower === 'boolean') ? (p.lowPower ? 'medium' : 'high') : detectDefaultQuality()),
         roleFilter: (p && typeof p.roleFilter === 'string') ? p.roleFilter : 'all',
         collapsed: (p && typeof p.collapsed === 'boolean') ? p.collapsed : defaultCollapsed
       };
@@ -140,7 +159,7 @@
         arcsEnabled: true,
         labelsEnabled: true,
         schemaCheck: false,
-        lowPower: detectDefaultLowPower(),
+        quality: detectDefaultQuality(),
         roleFilter: 'all',
         collapsed: defaultCollapsed
       };
@@ -1056,7 +1075,7 @@
         gl.enable(gl.DEPTH_TEST);
         gl.depthMask(false);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        var dpr = isLowPowerDevice() ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.5);
+        var dpr = targetPixelRatio();
         var zoomScale = Math.max(0.65, Math.min(1.25, 0.58 + (zoom - 7.5) * 0.11));
         gl.enableVertexAttribArray(this.baPos);
         gl.enableVertexAttribArray(this.baCol);
@@ -1132,7 +1151,10 @@
   var HOP_MS = 520, HOLD_MS = 2400, FADE_MS = 1400, MAX_ROUTES = 56;
   var PULSE_MS = 1100, TRAIL = 2.4, BASE_ALPHA = 0.22;
 
-  function arcSteps() { return isLowPowerDevice() ? 12 : 20; }
+  function arcSteps() {
+    var q = currentQuality();
+    return q === 'ultra' ? 10 : (q === 'medium' ? 12 : 20);
+  }
   function typeColor(name) {
     var colors = window.TYPE_COLORS || FALLBACK_COLORS;
     return colors[name] || FALLBACK_COLORS[name] || '#e5e7eb';
@@ -1548,7 +1570,8 @@
   function tick(ts) {
     state.raf = null;
     if (!state.map || !state.prefs.arcsEnabled || document.hidden) return;
-    if (ts - state.lastArcFrame < ARC_FRAME_MS) {
+    var frameBudget = currentQuality() === 'ultra' ? 33 : ARC_FRAME_MS;
+    if (ts - state.lastArcFrame < frameBudget) {
       state.raf = requestAnimationFrame(tick);
       return;
     }
@@ -2669,7 +2692,7 @@
         tiles: [TERRAIN_TILES],
         tileSize: 256,
         minzoom: 0,
-        maxzoom: isLowPowerDevice() ? 12 : 14,
+        maxzoom: targetDemMaxZoom(),
         encoding: 'terrarium'
       });
     }
@@ -2831,6 +2854,9 @@
     });
     state.dock.querySelectorAll('[data-cs3d-role]').forEach(function (btn) {
       btn.classList.toggle('active', btn.getAttribute('data-cs3d-role') === state.prefs.roleFilter);
+    });
+    state.dock.querySelectorAll('[data-cs3d-qual]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-cs3d-qual') === currentQuality());
     });
     var exVal = state.dock.querySelector('[data-cs3d-ex-val]');
     if (exVal) exVal.textContent = state.prefs.exaggeration.toFixed(2) + '×';
@@ -3728,7 +3754,14 @@
             '<label class="cs3d-toggle-row"><span>Node-Namen anzeigen</span><input type="checkbox" data-cs3d-labels ' + (state.prefs.labelsEnabled ? 'checked' : '') + '></label>' +
             '<label class="cs3d-toggle-row"><span>Namensschema prüfen (AT-XX)</span><input type="checkbox" data-cs3d-schema ' + (state.prefs.schemaCheck ? 'checked' : '') + '></label>' +
             '<div class="cs3d-schema-stats" data-cs3d-schema-stats></div>' +
-            '<label class="cs3d-toggle-row" title="Reduziert Pixel-Dichte & Gelände-Detail für ältere Tablets/Handys"><span>Performance-Modus (Tablets)</span><input type="checkbox" data-cs3d-lowpower ' + (state.prefs.lowPower ? 'checked' : '') + '></label>' +
+            '<div class="cs3d-row">' +
+              '<div class="cs3d-label"><span>Grafik / Performance</span></div>' +
+              '<div class="cs3d-seg">' +
+                '<button type="button" data-cs3d-qual="high" title="Volle Schärfe & z=14 Gelände (PC)">Hoch</button>' +
+                '<button type="button" data-cs3d-qual="medium" title="1.0× Auflösung & z=12 Gelände (Tablet)">Mittel</button>' +
+                '<button type="button" data-cs3d-qual="ultra" title="0.65× Auflösung (~5× weniger Pixel) für sehr alte Tablets">Ultra-Perf</button>' +
+              '</div>' +
+            '</div>' +
             '<button type="button" class="cs3d-btn" data-cs3d-precache>Kärnten-Kacheln cachen (~25 MB)</button>' +
           '</div>' +
         '</details>' +
@@ -3790,17 +3823,18 @@
         updateSource();
       });
     }
-    var lpChk = dock.querySelector('[data-cs3d-lowpower]');
-    if (lpChk) {
-      lpChk.addEventListener('change', function (e) {
-        state.prefs.lowPower = Boolean(e.target.checked);
+    dock.querySelectorAll('[data-cs3d-qual]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var q = btn.getAttribute('data-cs3d-qual') || 'high';
+        if (state.prefs.quality === q) return;
+        state.prefs.quality = q;
         savePrefs();
-        // Apply immediately by rebuilding the 3D style/canvas cleanly
+        updateDockUi();
         var curPage = state.page || '3d';
         deactivate(true);
         setTimeout(function () { activate(curPage); }, 60);
       });
-    }
+    });
     var arcsChk = dock.querySelector('[data-cs3d-arcs]');
     if (arcsChk) {
       arcsChk.addEventListener('change', function (e) {
@@ -4001,8 +4035,8 @@
 
       var view = defaultCarinthiaView();
       var initialStyle = styleForBasemap(state.prefs.basemap);
-      var lowPow = isLowPowerDevice();
-      var maxPr = lowPow ? 1.0 : 1.5;
+      var qual = currentQuality();
+      var lowPow = qual !== 'high';
 
       state.map = new maplibregl.Map({
         container: overlay,
@@ -4016,9 +4050,9 @@
         touchZoomRotate: true,
         dragRotate: true,
         antialias: !lowPow,
-        pixelRatio: Math.min(window.devicePixelRatio || 1, maxPr),
+        pixelRatio: targetPixelRatio(),
         fadeDuration: 0,
-        maxTileCacheSize: lowPow ? 120 : 420,
+        maxTileCacheSize: qual === 'ultra' ? 72 : (qual === 'medium' ? 140 : 420),
         refreshExpiredTiles: false,
         attributionControl: true
       });
