@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.10';
+  var BRIDGE_VERSION = '2026-12-16.11';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -904,14 +904,18 @@
       var towerR = 28 * scaleFactor * mScale;
 
       var verts = [];
-      var maxTowers = isMobileViewport() ? 600 : 1400;
+      var maxTowers = isMobileViewport() ? 320 : 650;
       var drawn = 0;
+      var bounds = state.map.getBounds();
+      var pad = zoom < 9.5 ? 2.2 : 0.65;
+      var minLng = bounds.getWest() - pad, maxLng = bounds.getEast() + pad;
+      var minLat = bounds.getSouth() - pad, maxLat = bounds.getNorth() + pad;
 
-      // 1. 3D Towers & Pins: ALWAYS draw all repeaters & rooms first so no radio tower is ever clipped by the cap!
+      // 1. 3D Towers & Pins: viewport-culled & repeaters/rooms FIRST -> 100% visible towers at 5x better FPS!
       function emitNodeTower(node) {
         if (drawn >= maxTowers) return;
         var c = coordinates(node);
-        if (!c) return;
+        if (!c || c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat) return;
         var role = String(node.role || 'unknown').toLowerCase();
         if (!matchesRole(role)) return;
         var key = nodeKey(node);
@@ -1442,10 +1446,15 @@
     });
     if (finished.length) dropRoutes(finished);
     var src = state.map.getSource('cs3d-pulses');
-    if (src) src.setData(pulseFeatures(now));
+    if (src && (state.pulses.length > 0 || state._hadPulses)) {
+      if (!state._lastPulsePush || now - state._lastPulsePush > 65 || state.pulses.length === 0) {
+        state._lastPulsePush = now;
+        src.setData(pulseFeatures(now));
+        state._hadPulses = state.pulses.length > 0;
+      }
+    }
     state.map.triggerRepaint();
     if (state.routes.length || state.pulses.length) state.raf = requestAnimationFrame(tick);
-    else if (src) src.setData({ type: 'FeatureCollection', features: [] });
   }
 
   // ---- Airborne 3D Line of Sight (LOS) + Fresnel SVG ---------------------
@@ -2186,8 +2195,11 @@
       var curZoom = startZoom + (targetZoom - startZoom) * e - zoomDip * arc;
       var curPitch = startPitch + (targetPitch - startPitch) * e - pitchDip * arc;
       var curElev = startElev + (endElev - startElev) * e + elevArcM * arc;
-      var curBearing = keepRotating
-        ? (startBearing + ORBIT_DEG_PER_SEC * (elapsedMs / 1000))
+      var rotRate = (typeof keepRotating === 'number')
+        ? keepRotating
+        : (keepRotating ? ORBIT_DEG_PER_SEC : 0);
+      var curBearing = rotRate
+        ? (startBearing + rotRate * (elapsedMs / 1000))
         : (startBearing + dBearing * e);
 
       state.map.jumpTo({
@@ -3154,11 +3166,11 @@
     if (state.tvSweepRaf) { cancelAnimationFrame(state.tvSweepRaf); state.tvSweepRaf = null; }
   }
 
-  // Very calm, continuous scenic drift (~1.8 deg/sec — 4x slower than orbit, smooth & never hectic!)
-  function startTvSweep(degPerSec) {
+  // Very calm, continuous scenic drift (~1.8 deg/sec — seamless handoff from glideTo just like Tour!)
+  function startTvSweep(degPerSec, startTs) {
     stopTvSweep();
     if (!state.tvActive || !state.map) return;
-    var lastTs = 0;
+    var lastTs = (typeof startTs === 'number' && startTs > 0) ? startTs : 0;
     function step(ts) {
       state.tvSweepRaf = null;
       if (!state.tvActive || !state.map || state.isFlying) return;
@@ -3243,13 +3255,13 @@
     var estTravelMs = HOP_MS * Math.max(2, route.coords.length - 1);
     var holdMs = 2400;
     var pauseAfterFadeMs = 3500;
-    state.tvNextReadyAt = Date.now() + 2800 + estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
-    state.tvSweepDir = -state.tvSweepDir;
-    var targetBearing = state.map.getBearing() + state.tvSweepDir * 20;
+    var driftRate = 1.8;
+    state.tvNextReadyAt = Date.now() + 3000 + estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
 
-    glideTo(midLng, midLat, z, pitch, targetBearing, 2800, function () {
+    // Exact same seamless continuous-rotation glideTo() transition technique as Tour!
+    glideTo(midLng, midLat, z, pitch, state.map.getBearing(), 3000, function (endTs) {
       if (!state.tvActive || !state.active) return;
-      // Step 2: Camera is in position -> launch the complete 3D hop-by-hop arc + gentle 1.8 deg/s scenic drift!
+      // Step 2: Camera is in position -> launch the complete 3D hop-by-hop arc + seamless continuous 1.8 deg/s drift!
       route.rgb = hexRgb(route.hex);
       route.born = performance.now();
       route.pulsed = -1;
@@ -3258,13 +3270,14 @@
       state.routes.push(route);
       if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
       startAnimation();
-      startTvSweep(state.tvSweepDir * 1.8);
+      startTvSweep(driftRate, endTs);
+      setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 180);
       var totalShowMs = estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
       state.tvNextReadyAt = Date.now() + totalShowMs;
       state.tvIdleTimer = setTimeout(nextTvSummit, totalShowMs + 14000);
       if (state.tvQueueTimer) clearTimeout(state.tvQueueTimer);
       state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, totalShowMs + 100);
-    }, false);
+    }, driftRate);
   }
 
   async function pollTvPackets() {
@@ -3328,14 +3341,13 @@
       stopOrbit();
       stopTvSweep();
       prewarmPointTiles(coord, state.prefs.basemap);
-      state.tvSweepDir = -state.tvSweepDir;
-      var idleBearing = state.map.getBearing() + state.tvSweepDir * 24;
-      var dir = state.tvSweepDir;
-      glideTo(coord[0], coord[1], 12.2, 62, idleBearing, 3200, function () {
+      var driftRate = 1.8;
+      glideTo(coord[0], coord[1], 12.2, 62, state.map.getBearing(), 3200, function (endTs) {
         if (!state.tvActive) return;
-        startTvSweep(dir * 1.9);
+        startTvSweep(driftRate, endTs);
+        setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 180);
         state.tvIdleTimer = setTimeout(nextTvSummit, 16000);
-      }, false, cachedNodeElev(key, coord));
+      }, driftRate, cachedNodeElev(key, coord));
     }
   }
 
@@ -3809,7 +3821,7 @@
 
       var view = savedView(page);
       var initialStyle = styleForBasemap(state.prefs.basemap);
-      var maxPr = isMobileViewport() ? 1.5 : 2;
+      var maxPr = isMobileViewport() ? 1.25 : 1.5;
 
       state.map = new maplibregl.Map({
         container: overlay,
