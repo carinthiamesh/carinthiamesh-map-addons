@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.1';
+  var BRIDGE_VERSION = '2026-12-16.2';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -218,7 +218,50 @@
 
   function currentPage() {
     var route = (location.hash || '').replace(/^#\/?/, '').split('?')[0].split('/')[0].toLowerCase();
-    return route === 'map' || route === 'live' || route === '3d' ? route : null;
+    return route === 'map' || route === 'live' || route === '3d' || route === 'demo' ? route : null;
+  }
+
+  var isolatedDemoPromise = null;
+  function loadIsolatedDemo() {
+    if (window.CS3D_Demo) return Promise.resolve(window.CS3D_Demo);
+    if (isolatedDemoPromise) return isolatedDemoPromise;
+    isolatedDemoPromise = new Promise(function (resolve, reject) {
+      if (!document.querySelector('link[data-cs3d-demo-css]')) {
+        var lnk = document.createElement('link');
+        lnk.rel = 'stylesheet';
+        lnk.href = '/addons/3d/demo.css';
+        lnk.setAttribute('data-cs3d-demo-css', '1');
+        document.head.appendChild(lnk);
+      }
+      var sc = document.createElement('script');
+      sc.src = '/addons/3d/demo.js';
+      sc.async = true;
+      sc.onload = function () {
+        if (window.CS3D_Demo) resolve(window.CS3D_Demo);
+        else reject(new Error('CS3D_Demo missing'));
+      };
+      sc.onerror = function () { reject(new Error('Failed to load /addons/3d/demo.js')); };
+      document.head.appendChild(sc);
+    });
+    return isolatedDemoPromise;
+  }
+
+  function openIsolatedDemo() {
+    if (state.active) {
+      stopTour();
+      stopOrbit();
+      if (state.flight && state.flight.active) stopFlight();
+    }
+    loadIsolatedDemo().then(function (api) {
+      if (currentPage() !== 'demo') return;
+      api.open(function () {
+        if (currentPage() === 'demo') {
+          location.hash = state.returnHash || '#/live';
+        }
+      });
+    }).catch(function (err) {
+      console.error('[corescope-3d] demo load failed', err);
+    });
   }
 
   function hostFor(page) {
@@ -2793,8 +2836,8 @@
       else startOrbit();
     });
     dock.querySelector('[data-cs3d-demo]').addEventListener('click', function () {
-      if (state.demoActive) stopDemo();
-      else runDemoScenario('1hop');
+      state.returnHash = location.hash || '#/3d';
+      location.hash = '#/demo';
     });
     dock.querySelector('[data-cs3d-reset]').addEventListener('click', function () {
       stopGlide();
@@ -3070,6 +3113,14 @@
   function observe() {
     ensureNavbarLink();
     var page = currentPage();
+    if (page === 'demo') {
+      if (state.active) deactivate(true);
+      if (!window.CS3D_Demo || !window.CS3D_Demo.isOpen()) openIsolatedDemo();
+      return;
+    }
+    if (window.CS3D_Demo && window.CS3D_Demo.isOpen()) {
+      window.CS3D_Demo.close(false);
+    }
     if (page === '3d') {
       if (!state.active) activate('3d');
       return;

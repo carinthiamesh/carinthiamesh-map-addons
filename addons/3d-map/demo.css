@@ -1,0 +1,358 @@
+/* CarinthiaMesh Isolated 3D MeshCore Explainer Demo */
+body.csdemo-open {
+  overflow: hidden !important;
+}
+
+.csdemo-stage {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  z-index: 100020;
+  background: radial-gradient(circle at 50% 25%, #161436 0%, #0b0a1e 72%, #060612 100%);
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  color: #f3f0ff;
+  user-select: none;
+  touch-action: none;
+}
+
+.csdemo-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+}
+.csdemo-canvas:active {
+  cursor: grabbing;
+}
+
+/* 3D-projected floating node labels */
+.csdemo-labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.csdemo-node-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(196, 181, 253, 0.35);
+  background: rgba(15, 13, 35, 0.82);
+  backdrop-filter: blur(8px);
+  color: #f5f3ff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  pointer-events: none;
+  transition: border-color 0.2s, background 0.2s, box-shadow 0.2s;
+}
+.csdemo-node-label.hidden {
+  display: none !important;
+}
+.csdemo-node-label.clickable {
+  pointer-events: auto;
+  cursor: pointer;
+}
+.csdemo-node-label.clickable:hover {
+  border-color: #38bdf8;
+  background: rgba(28, 24, 66, 0.95);
+}
+.csdemo-node-label.selected {
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.35), 0 8px 22px rgba(0, 0, 0, 0.5);
+}
+.csdemo-node-label.off {
+  opacity: 0.62;
+  border-style: dashed;
+}
+.csdemo-node-label.place-cta {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.92), rgba(5, 150, 105, 0.95));
+  border-color: #6ee7b7;
+  color: #ffffff;
+  font-weight: 700;
+  padding: 7px 13px;
+  box-shadow: 0 0 22px rgba(16, 185, 129, 0.65);
+  animation: csdemo-bob 1.5s ease-in-out infinite;
+}
+
+@keyframes csdemo-bob {
+  0%, 100% { filter: brightness(1.0); }
+  50% { filter: brightness(1.22); }
+}
+
+.csdemo-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.csdemo-dot.user { background: #38bdf8; box-shadow: 0 0 8px #38bdf8; }
+.csdemo-dot.on { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+.csdemo-dot.off { background: #94a3b8; }
+.csdemo-dot.pulse { background: #ffffff; box-shadow: 0 0 10px #ffffff; }
+
+/* Top bar */
+.csdemo-topbar {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top));
+  left: max(12px, env(safe-area-inset-left));
+  right: max(12px, env(safe-area-inset-right));
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.csdemo-brand {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: rgba(15, 13, 36, 0.84);
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  backdrop-filter: blur(10px);
+  font-size: 13px;
+}
+.csdemo-brand span:last-child {
+  font-size: 11px;
+  color: #a5b4fc;
+}
+.csdemo-brand-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 10px #22c55e;
+}
+
+.csdemo-top-actions {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.csdemo-top-btn {
+  padding: 7px 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.4);
+  background: rgba(24, 20, 56, 0.88);
+  color: #f3f0ff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+  transition: background 0.15s, border-color 0.15s;
+}
+.csdemo-top-btn:hover {
+  background: rgba(67, 56, 202, 0.72);
+  border-color: #a78bfa;
+}
+.csdemo-close-btn {
+  background: rgba(124, 58, 237, 0.88);
+  border-color: rgba(196, 181, 253, 0.55);
+}
+
+/* Live status toast */
+.csdemo-status {
+  position: absolute;
+  top: calc(max(12px, env(safe-area-inset-top)) + 48px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9;
+  padding: 7px 16px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: rgba(15, 13, 36, 0.88);
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  backdrop-filter: blur(10px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s;
+  max-width: min(92vw, 560px);
+  text-align: center;
+}
+.csdemo-status.visible { opacity: 1; }
+.csdemo-status.ok { border-color: rgba(34, 197, 94, 0.65); color: #bbf7d0; }
+.csdemo-status.err { border-color: rgba(239, 68, 68, 0.75); color: #fecaca; }
+.csdemo-status.info { border-color: rgba(56, 189, 248, 0.65); color: #bae6fd; }
+
+/* Bottom HUD Card */
+.csdemo-hud {
+  position: absolute;
+  left: 50%;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: min(94vw, 640px);
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.csdemo-steps {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+}
+.csdemo-steps::-webkit-scrollbar { display: none; }
+
+.csdemo-steps button {
+  flex: 0 0 auto;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.32);
+  background: rgba(15, 13, 36, 0.82);
+  color: #cbd5e1;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+}
+.csdemo-steps button.active {
+  background: linear-gradient(135deg, #7c3aed, #4f46e5);
+  border-color: #c4b5fd;
+  color: #ffffff;
+}
+
+.csdemo-card {
+  background: rgba(15, 13, 36, 0.88);
+  border: 1px solid rgba(167, 139, 250, 0.38);
+  border-radius: 16px;
+  padding: 13px 15px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+}
+
+.csdemo-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.csdemo-card-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.csdemo-badge {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(56, 189, 248, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  color: #7dd3fc;
+}
+.csdemo-badge.ok {
+  background: rgba(34, 197, 94, 0.18);
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #86efac;
+}
+.csdemo-badge.err {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.6);
+  color: #fca5a5;
+}
+
+.csdemo-text {
+  margin: 0 0 11px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #e2e8f0;
+}
+.csdemo-text strong {
+  color: #ffffff;
+}
+
+.csdemo-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.csdemo-btn {
+  padding: 9px 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  background: rgba(30, 27, 68, 0.85);
+  color: #f3f0ff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.1s, background 0.15s;
+}
+.csdemo-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.csdemo-btn:hover:not(:disabled) {
+  background: rgba(55, 48, 120, 0.92);
+}
+.csdemo-btn-accent {
+  flex: 1 1 auto;
+  background: linear-gradient(135deg, #0ea5e9, #2563eb);
+  border-color: rgba(125, 211, 252, 0.6);
+  color: #ffffff;
+}
+.csdemo-btn-primary {
+  background: linear-gradient(135deg, #7c3aed, #6366f1);
+  border-color: rgba(196, 181, 253, 0.6);
+  color: #ffffff;
+}
+
+.csdemo-hint {
+  text-align: center;
+  font-size: 11px;
+  color: rgba(203, 213, 225, 0.72);
+}
+
+@media (max-width: 680px) {
+  .csdemo-brand span:last-child {
+    display: none;
+  }
+  .csdemo-top-btn {
+    padding: 6px 10px;
+    font-size: 11.5px;
+  }
+  .csdemo-card {
+    padding: 10px 12px;
+  }
+  .csdemo-card-head h3 {
+    font-size: 13.5px;
+  }
+  .csdemo-text {
+    font-size: 12px;
+    margin-bottom: 9px;
+  }
+  .csdemo-btn {
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+  .csdemo-hint {
+    display: none;
+  }
+}
