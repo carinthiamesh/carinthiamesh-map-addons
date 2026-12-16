@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.17';
+  var BRIDGE_VERSION = '2026-12-16.18';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -1766,13 +1766,13 @@
   }
 
   // ---- 360° Orbit & Carinthia Summit Tour --------------------------------
-  function stopOrbit() {
+  function stopOrbit(fromUserInput) {
     if (!state.orbitActive && !state.orbitRaf && !state.orbitTimer) return;
     state.orbitActive = false;
     state.orbitTarget = null;
     if (state.orbitRaf) { cancelAnimationFrame(state.orbitRaf); state.orbitRaf = null; }
     if (state.orbitTimer) { clearTimeout(state.orbitTimer); state.orbitTimer = null; }
-    if (state.map && !state.isFlying && typeof state.map.stop === 'function') {
+    if (!fromUserInput && state.map && !state.isFlying && typeof state.map.stop === 'function') {
       try { state.map.stop(); } catch (_) {}
     }
     updateOrbitButton();
@@ -2234,13 +2234,17 @@
     state.map.setLayoutProperty('cs3d-node-labels', 'visibility', state.prefs.labelsEnabled ? 'visible' : 'none');
   }
 
-  function stopGlide(restoreClamp) {
+  function stopGlide(restoreClamp, fromUserInput) {
+    var wasFlying = state.isFlying;
     state.flyToken++;
     state.isFlying = false;
     if (state.glideRaf) { cancelAnimationFrame(state.glideRaf); state.glideRaf = null; }
     if (state.glideTimer) { clearTimeout(state.glideTimer); state.glideTimer = null; }
     if (restoreClamp && state.map) {
-      if (typeof state.map.stop === 'function') { try { state.map.stop(); } catch (_) {} }
+      // NEVER call map.stop() during mousedown/wheel/dragstart — it cancels MapLibre's own drag/zoom gesture!
+      if (wasFlying && !fromUserInput && typeof state.map.stop === 'function') {
+        try { state.map.stop(); } catch (_) {}
+      }
       if (typeof state.map.setCenterClampedToGround === 'function') {
         try { state.map.setCenterClampedToGround(true); } catch (_) {}
       }
@@ -4000,7 +4004,7 @@
 
       state.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
       ['dragstart', 'mousedown', 'touchstart', 'wheel'].forEach(function (ev) {
-        state.map.on(ev, function () { stopGlide(true); stopTvSweep(); stopOrbit(); stopTour(); });
+        state.map.on(ev, function () { stopGlide(true, true); stopTvSweep(); stopOrbit(true); stopTour(); });
       });
       state.map.once('style.load', function () { makeLayers(); });
       state.map.on('load', function () {
