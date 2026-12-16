@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.4';
+  var BRIDGE_VERSION = '2026-12-16.5';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -190,6 +190,8 @@
     tvEl: null,
     tvClockTimer: null,
     tvIdleTimer: null,
+    tvPollTimer: null,
+    tvSeenHashes: new Set(),
     tvLastFollowTs: 0,
     tvPktTimes: [],
     tvTickerItems: [],
@@ -1056,40 +1058,114 @@
     var node = pubkey && (state.nodes.get(pubkey) || state.nodes.get(String(pubkey).toLowerCase()));
     return coordinates(node) || coordinates(fallback);
   }
+  function packetPayload(pkt) {
+    if (!pkt) return {};
+    if (pkt.decoded && pkt.decoded.payload) return pkt.decoded.payload;
+    if (typeof pkt.decoded_json === 'string' && pkt.decoded_json) {
+      try { return JSON.parse(pkt.decoded_json) || {}; } catch (_) {}
+    }
+    return {};
+  }
+
   function packetType(pkt) {
-    var payload = (pkt.decoded && pkt.decoded.payload) || {};
-    return (pkt.decoded && pkt.decoded.header && pkt.decoded.header.payloadTypeName) || payload.type || 'UNKNOWN';
+    var payload = packetPayload(pkt);
+    return (pkt && pkt.decoded && pkt.decoded.header && pkt.decoded.header.payloadTypeName) || payload.type || 'UNKNOWN';
+  }
+
+  function resolveHopLocal(hopHex, refCoord) {
+    var prefix = String(hopHex || '').trim().toLowerCase();
+    if (!prefix) return null;
+    var best = null, bestScore = Infinity;
+    var ref = refCoord || [14.3, 46.7];
+    state.nodes.forEach(function (node, key) {
+      if (key.toLowerCase().indexOf(prefix) !== 0) return;
+      var c = coordinates(node);
+      if (!c) return;
+      var role = String(node.role || '').toLowerCase();
+      var roleBonus = (role === 'repeater' || role === 'room') ? 0 : 120000;
+      var d = haversine(ref, c) + roleBonus;
+      if (d < bestScore) { bestScore = d; best = { key: key, coord: c, name: node.name || key.slice(0, 10) }; }
+    });
+    return best;
   }
 
   function routeFor(pkt) {
-    if (!pkt || !window.HopResolver || typeof HopResolver.ready !== 'function' || !HopResolver.ready()) return null;
-    var hops, resolved = null;
+    if (!pkt) return null;
+    var hops = null, resolved = null;
     try { hops = typeof window.getParsedPath === 'function' ? getParsedPath(pkt) : pkt._parsedPath; } catch (_) { hops = pkt._parsedPath; }
     if (!Array.isArray(hops) || !hops.length) hops = (pkt.decoded && pkt.decoded.path && pkt.decoded.path.hops) || [];
-    if (!hops.length) return null;
-    try { resolved = typeof window.getResolvedPath === 'function' ? getResolvedPath(pkt) : pkt._parsedResolvedPath; } catch (_) {}
-    var payload = (pkt.decoded && pkt.decoded.payload) || {};
-    var senderOk = payload.lat != null && payload.lon != null && !(payload.lat === 0 && payload.lon === 0);
-    var map;
-    try {
-      map = resolved && resolved.length === hops.length
-        ? HopResolver.resolveFromServer(hops, resolved)
-        : HopResolver.resolve(hops, senderOk ? payload.lat : null, senderOk ? payload.lon : null, null, null, null);
-    } catch (_) { return null; }
+    if ((!Array.isArray(hops) || !hops.length) && typeof pkt.path_json === 'string') {
+      try { hops = JSON.parse(pkt.path_json); } catch (_) { hops = []; }
+    }
+    var payload = packetPayload(pkt);
+    var senderOk = payload.lat != null && payload.lon != null && !(Number(payload.lat) === 0 && Number(payload.lon) === 0);
     var coords = [];
-    if (payload.pubKey && senderOk) coords.push([Number(payload.lon), Number(payload.lat)]);
-    hops.forEach(function (hop) {
-      var r = map && map[hop];
-      if (!r || !r.pubkey || r.unreliable) return;
-      var cand = (r.candidates || []).filter(function (c) { return c.pubkey === r.pubkey; })[0];
-      var c = nodeCoord(r.pubkey, cand);
-      if (!c) return;
-      var last = coords[coords.length - 1];
-      if (!last || last[0] !== c[0] || last[1] !== c[1]) coords.push(c);
-    });
+    var names = [];
+    if (senderOk) {
+      coords.push([Number(payload.lon), Number(payload.lat)]);
+      names.push(payload.name || payload.sender || 'Sender');
+    } else if (payload.pubKey) {
+      var sc = nodeCoord(payload.pubKey, null);
+      if (sc) {
+        coords.push(sc);
+        var sn = state.nodes.get(payload.pubKey) || state.nodes.get(String(payload.pubKey).toLowerCase());
+        names.push((sn && sn.name) || String(payload.pubKey).slice(0, 8));
+      }
+    }
+
+    var useCoreResolver = Boolean(window.HopResolver && typeof HopResolver.ready === 'function' && HopResolver.ready());
+    if (useCoreResolver && Array.isArray(hops) && hops.length) {
+      try { resolved = typeof window.getResolvedPath === 'function' ? getResolvedPath(pkt) : pkt._parsedResolvedPath; } catch (_) {}
+      var map = null;
+      try {
+        map = resolved && resolved.length === hops.length
+          ? HopResolver.resolveFromServer(hops, resolved)
+          : HopResolver.resolve(hops, senderOk ? payload.lat : null, senderOk ? payload.lon : null, null, null, null);
+      } catch (_) { map = null; }
+      hops.forEach(function (hop) {
+        var r = map && map[hop];
+        if (!r || !r.pubkey || r.unreliable) return;
+        var cand = (r.candidates || []).filter(function (c) { return c.pubkey === r.pubkey; })[0];
+        var c = nodeCoord(r.pubkey, cand);
+        if (!c) return;
+        var last = coords[coords.length - 1];
+        if (!last || last[0] !== c[0] || last[1] !== c[1]) {
+          coords.push(c);
+          var nd = state.nodes.get(r.pubkey) || state.nodes.get(String(r.pubkey).toLowerCase());
+          names.push((nd && nd.name) || (cand && cand.name) || String(hop));
+        }
+      });
+    } else if (Array.isArray(hops) && hops.length) {
+      // Built-in local resolver fallback (works standalone on #/3d even without visiting #/live first!)
+      hops.forEach(function (hop) {
+        var ref = coords.length ? coords[coords.length - 1] : [14.3, 46.7];
+        var hit = resolveHopLocal(hop, ref);
+        if (!hit) return;
+        var last = coords[coords.length - 1];
+        if (!last || last[0] !== hit.coord[0] || last[1] !== hit.coord[1]) {
+          coords.push(hit.coord);
+          names.push(hit.name);
+        }
+      });
+    }
+
+    // If we only have 1 hop/point so far, connect to the receiving observer if known
+    if (coords.length === 1 && pkt.observer_id) {
+      var obsC = nodeCoord(pkt.observer_id, null);
+      if (obsC && (obsC[0] !== coords[0][0] || obsC[1] !== coords[0][1])) {
+        coords.push(obsC);
+        names.push(pkt.observer_name || 'Observer');
+      }
+    }
+
     if (coords.length < 2) return null;
     var typeName = packetType(pkt);
-    return { coords: coords, hex: typeColor(typeName), key: (pkt.hash || pkt.id || '') + '|' + hops.join(',') };
+    return {
+      coords: coords,
+      names: names,
+      hex: typeColor(typeName),
+      key: (pkt.hash || pkt.id || '') + '|' + (Array.isArray(hops) ? hops.join(',') : '')
+    };
   }
 
   function addPulse(coord, hex) {
@@ -2101,10 +2177,7 @@
 
     var key = nodeKey(node);
     state.focusedKey = key || null;
-    var role = String(node.role || '').toLowerCase();
-    if (role === 'repeater' && key) {
-      loadRepeaterReach(key, node.name || key.slice(0, 10), coord);
-    }
+    clearReach();
 
     var cur = state.map.getCenter();
     var distKm = haversine([cur.lng, cur.lat], coord) / 1000;
@@ -2352,11 +2425,6 @@
         return;
       }
 
-      if (props.role === 'repeater' && props.key) {
-        state.focusedKey = props.key;
-        loadRepeaterReach(props.key, props.name, coord);
-      }
-
       var elev = Math.round(groundElevation(coord));
       var roleColor = ROLE_COLORS[props.role] || '#8b5cf6';
       var shortKey = String(props.key || '').slice(0, 12);
@@ -2373,6 +2441,9 @@
       }
       var healthBtn = props.role === 'repeater'
         ? '<a class="cs3d-pop-link" href="#/health/' + encodeURIComponent(props.key) + '">Health →</a>'
+        : '';
+      var reachBtn = props.role === 'repeater'
+        ? '<button type="button" class="cs3d-pop-link" data-cs3d-load-reach>Reach</button>'
         : '';
 
       var rawName = props.rawName || props.name;
@@ -2394,28 +2465,43 @@
         '<div class="cs3d-pop-links">' +
           '<a class="cs3d-pop-link" href="#/nodes/' + encodeURIComponent(props.key) + '">Details →</a>' +
           healthBtn +
+          reachBtn +
           '<button type="button" class="cs3d-pop-link" data-cs3d-orbit-node>Umfliegen</button>' +
           '<button type="button" class="cs3d-pop-link" data-cs3d-start-los>Sichtlinie</button>' +
         '</div>';
 
+      var rBtn = wrap.querySelector('[data-cs3d-load-reach]');
+      if (rBtn) {
+        rBtn.addEventListener('click', function () {
+          state.focusedKey = props.key;
+          loadRepeaterReach(props.key, rawName, coord);
+          rBtn.textContent = 'Reach ✓';
+        });
+      }
+
       wrap.querySelector('[data-cs3d-orbit-node]').addEventListener('click', function () {
         if (state.popup) state.popup.remove();
-        flyToNode({ public_key: props.key, name: props.name, role: props.role, lat: coord[1], lon: coord[0] }, false);
+        flyToNode({ public_key: props.key, name: rawName, role: props.role, lat: coord[1], lon: coord[0] }, false);
       });
 
       wrap.querySelector('[data-cs3d-start-los]').addEventListener('click', function () {
         state.losResult = null;
-        state.losStart = { key: props.key, name: props.name, coord: coord };
+        state.losStart = { key: props.key, name: rawName, coord: coord };
         if (state.prefs.collapsed) { state.prefs.collapsed = false; updateDockUi(); }
         updateLosBox();
         if (state.popup) state.popup.remove();
       });
 
       if (state.popup) state.popup.remove();
+      var popKey = props.key;
       state.popup = new state.maplibregl.Popup({ closeButton: true, maxWidth: '280px', offset: 12 })
         .setLngLat(coord)
         .setDOMContent(wrap)
         .addTo(state.map);
+      state.popup.on('close', function () {
+        if (state.reachData && state.reachData.key === popKey) clearReach();
+        if (state.focusedKey === popKey) { state.focusedKey = null; markWorldDirty(); }
+      });
     });
   }
 
@@ -2956,22 +3042,24 @@
 
     var typeName = packetType(pkt);
     var color = typeColor(typeName);
-    var payload = (pkt.decoded && pkt.decoded.payload) || {};
+    var payload = packetPayload(pkt);
     var sender = payload.name || payload.sender || payload.senderName || '';
     if (!sender && payload.pubKey) {
       var sn = state.nodes.get(payload.pubKey) || state.nodes.get(String(payload.pubKey).toLowerCase());
       if (sn && sn.name) sender = sn.name;
     }
-    var hopNames = [];
+    var hopNames = (route && Array.isArray(route.names) && route.names.length) ? route.names.slice() : [];
     var totalKm = 0;
     if (route && route.coords && route.coords.length >= 2) {
       for (var i = 0; i < route.coords.length; i++) {
         if (i > 0) totalKm += haversine(route.coords[i - 1], route.coords[i]) / 1000;
-        var nm = resolveNodeNameNear(route.coords[i]);
-        if (nm && hopNames[hopNames.length - 1] !== nm) hopNames.push(nm);
+        if (!hopNames.length) {
+          var nm = resolveNodeNameNear(route.coords[i]);
+          if (nm && hopNames[hopNames.length - 1] !== nm) hopNames.push(nm);
+        }
       }
     }
-    var title = sender || (hopNames[0] || 'Mesh-Node');
+    var title = sender || (hopNames[0] || pkt.observer_name || 'Mesh-Node');
     if (hopNames.length >= 2) {
       title = hopNames.slice(0, 4).join(' → ');
     }
@@ -2997,21 +3085,63 @@
     if (state.tvTickerItems.length > 8) state.tvTickerItems.pop();
     updateTvTicker();
 
-    // Auto-Director: glide smoothly to watch interesting live routes (with 12s cooldown)
-    if (route && route.coords && route.coords.length >= 2 && !state.isFlying && (nowMs - state.tvLastFollowTs > 12000)) {
-      state.tvLastFollowTs = nowMs;
-      if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
-      var a = route.coords[0], b = route.coords[route.coords.length - 1];
-      var midLng = a[0] * 0.4 + b[0] * 0.6;
-      var midLat = a[1] * 0.4 + b[1] * 0.6;
-      var z = totalKm < 15 ? 12.1 : (totalKm < 45 ? 11.2 : 10.3);
-      stopOrbit();
-      glideTo(midLng, midLat, z, 72, state.map.getBearing(), 3200, function (endTs) {
-        if (!state.tvActive) return;
-        startOrbit(endTs);
-        state.tvIdleTimer = setTimeout(nextTvSummit, 14000);
-      }, true);
+    // Auto-Director: truly follow live packet routes across the mountains (8s cooldown)
+    if (nowMs - state.tvLastFollowTs > 8000 && !state.isFlying) {
+      if (route && route.coords && route.coords.length >= 2) {
+        state.tvLastFollowTs = nowMs;
+        if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
+        var a = route.coords[0];
+        var b = route.coords[route.coords.length - 1];
+        var z = totalKm < 12 ? 12.2 : (totalKm < 40 ? 11.4 : 10.5);
+        // Compute camera bearing looking roughly along the packet route!
+        var routeBearing = Math.atan2(b[0] - a[0], b[1] - a[1]) * 180 / Math.PI;
+        prewarmPointTiles(b, state.prefs.basemap);
+        stopOrbit();
+        // Smoothly glide along the route from start toward destination!
+        glideTo(b[0], b[1], z, 72, routeBearing, 3400, function (endTs) {
+          if (!state.tvActive) return;
+          startOrbit(endTs);
+          state.tvIdleTimer = setTimeout(nextTvSummit, 24000);
+        }, true);
+      } else {
+        var singleCoord = coordinates(payload) || (pkt.observer_id && nodeCoord(pkt.observer_id, null));
+        if (singleCoord) {
+          state.tvLastFollowTs = nowMs;
+          if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
+          prewarmPointTiles(singleCoord, state.prefs.basemap);
+          stopOrbit();
+          glideTo(singleCoord[0], singleCoord[1], 12.4, 73, state.map.getBearing(), 3000, function (endTs) {
+            if (!state.tvActive) return;
+            startOrbit(endTs);
+            state.tvIdleTimer = setTimeout(nextTvSummit, 24000);
+          }, true);
+        }
+      }
     }
+  }
+
+  async function pollTvPackets() {
+    if (!state.tvActive || !state.active || document.hidden) return;
+    try {
+      var res = await fetch('/api/packets?limit=8', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      var body = await res.json();
+      var list = Array.isArray(body && body.packets) ? body.packets : [];
+      // Process oldest-to-newest among unseen packets
+      var fresh = [];
+      for (var i = list.length - 1; i >= 0; i--) {
+        var p = list[i];
+        var h = p && (p.hash || p.id);
+        if (!h || state.tvSeenHashes.has(h)) continue;
+        state.tvSeenHashes.add(h);
+        fresh.push(p);
+      }
+      if (state.tvSeenHashes.size > 300) state.tvSeenHashes.clear();
+      // Only feed the most recent 2 unseen packets per poll so camera tracks live traffic smoothly
+      fresh.slice(-2).forEach(function (p) {
+        try { addRoute(p); } catch (_) {}
+      });
+    } catch (_) {}
   }
 
   function nextTvSummit() {
@@ -3130,13 +3260,20 @@
     if (state.flight && state.flight.active) stopFlight();
     if (state.popup) { state.popup.remove(); state.popup = null; }
     state.tvActive = true;
+    state.tvLastFollowTs = 0;
+    state.tvSeenHashes.clear();
     state.prefs.arcsEnabled = true;
     document.body.classList.add('cs3d-tv');
     buildTvUi(state.stage);
     updateTvClockAndStats();
     updateTvTicker();
     state.tvClockTimer = setInterval(updateTvClockAndStats, 1000);
-    nextTvSummit();
+    // Start live packet poller immediately so Panorama TV follows real packets even on standalone #/3d!
+    setTvLowerThird('PANORAMA', '#8b5cf6', '📡 Verbinde mit Live-Mesh…', 'Suche aktuelles Paket in Kärnten', '');
+    pollTvPackets();
+    state.tvPollTimer = setInterval(pollTvPackets, 4500);
+    // Idle fallback only if no packet arrives within 10s
+    state.tvIdleTimer = setTimeout(nextTvSummit, 10000);
   }
 
   function stopTvMode() {
@@ -3144,6 +3281,7 @@
     state.tvActive = false;
     if (state.tvClockTimer) { clearInterval(state.tvClockTimer); state.tvClockTimer = null; }
     if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
+    if (state.tvPollTimer) { clearInterval(state.tvPollTimer); state.tvPollTimer = null; }
     stopTvAudio();
     stopGlide(true);
     stopOrbit();
