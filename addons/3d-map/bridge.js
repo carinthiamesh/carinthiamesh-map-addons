@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.3';
+  var BRIDGE_VERSION = '2026-12-16.4';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -186,6 +186,15 @@
     tourTimer: null,
     tourIdx: 0,
     tourStops: [],
+    tvActive: false,
+    tvEl: null,
+    tvClockTimer: null,
+    tvIdleTimer: null,
+    tvLastFollowTs: 0,
+    tvPktTimes: [],
+    tvTickerItems: [],
+    tvHideUiTimer: null,
+    tvAudio: { mode: 'off', playing: false, volume: 0.35, ctx: null, gain: null, timer: null, el: null, radioUrl: '', embedUrl: '' },
     keys: {},
     wasdRaf: null,
     wasdLastTs: 0,
@@ -638,17 +647,49 @@
     return state.health.get(String(pubkey).toLowerCase()) || null;
   }
 
-  var SCHEMA_RE = /^AT-[A-Z]{1,2}-.+/i;
+  // Exact CarinthiaMesh naming schema logic matching addons/schema-badge/schema-badge.js
+  var SCHEMA_OFF_RE = /^\W*AT-(LV8|KTN)(?![A-Za-z0-9])/i;
+  var SCHEMA_CODES = ' A AM B BA BB BD BG BH BK BL BM BN BP BR BZ DL DO DZ E EF EU FB FE FF FK FR FV FW G GB GD GF GK GM GR GS GU HA HB HE HF HL HO I IL IM JE JO JU JW K KB KD KF KG KI KK KL KO KR KS KU L LA LB LE LF LI LL LN LZ MA MD ME MI MT MU MZ N ND NK O OP OW P PE PL RA RE RI RO S SB SD SE SK SL SO SP SR SV SW SZ T TA TD TU UU V VB VD VI VK VL VO W WB WD WE WK WL WN WO WT WU WY WZ ZE ZT ZW ';
+  var CARINTHIA_POLY = [[12.72,47.10],[13.0,47.05],[13.25,47.10],[13.45,47.13],[13.62,47.07],[13.78,47.0],[13.88,46.93],[14.1,46.93],[14.35,47.03],[14.55,47.01],[14.75,47.06],[14.98,46.99],[15.02,46.8],[15.08,46.65],[14.95,46.6],[14.8,46.5],[14.57,46.37],[14.43,46.43],[14.26,46.43],[14.0,46.48],[13.71,46.51],[13.5,46.55],[13.28,46.55],[12.94,46.6],[12.72,46.64],[12.72,46.72],[12.9,46.77],[12.84,46.9],[12.74,47.0]];
+  var SCHEMA_WIKI_URL = 'https://wiki.carinthiamesh.com/repeater-setup';
 
-  function isSchemaCompliant(name) {
-    return SCHEMA_RE.test(String(name || '').trim());
+  function inCarinthiaPoly(lon, lat) {
+    var r = false, j = CARINTHIA_POLY.length - 1;
+    for (var i = 0; i < CARINTHIA_POLY.length; i++) {
+      var xi = CARINTHIA_POLY[i][0], yi = CARINTHIA_POLY[i][1], xj = CARINTHIA_POLY[j][0], yj = CARINTHIA_POLY[j][1];
+      if ((yi > lat) !== (yj > lat) && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi) r = !r;
+      j = i;
+    }
+    return r;
   }
 
-  function nodeBeaconColor(role, pubkey, name) {
-    if (role === 'repeater') {
-      if (state.prefs && state.prefs.schemaCheck) {
-        return isSchemaCompliant(name) ? '#22c55e' : '#ec4899';
-      }
+  function schemaNameOk(nm) {
+    var m = /^\W*AT-([A-Za-z]{1,2})(?![A-Za-z0-9])/i.exec(nm);
+    return !!m && SCHEMA_CODES.indexOf(' ' + m[1].toUpperCase() + ' ') >= 0;
+  }
+
+  function schemaForeign(nm) {
+    var m = /^\W*([A-Za-z]{2})-/.exec(nm);
+    return !!m && m[1].toUpperCase() !== 'AT';
+  }
+
+  function isOffSchemaNode(role, name, coord) {
+    var r = String(role || '').toLowerCase();
+    if (r !== 'repeater' && r !== 'room') return false;
+    var nm = String(name || '').trim();
+    if (!nm) return false;
+    if (SCHEMA_OFF_RE.test(nm)) return true;
+    if (!coord || coord.length < 2 || !inCarinthiaPoly(coord[0], coord[1])) return false;
+    if (schemaForeign(nm) || schemaNameOk(nm)) return false;
+    return true;
+  }
+
+  function nodeBeaconColor(role, pubkey, name, coord) {
+    var r = String(role || '').toLowerCase();
+    if ((r === 'repeater' || r === 'room') && state.prefs && state.prefs.schemaCheck) {
+      return isOffSchemaNode(r, name, coord) ? '#f5c542' : '#22c55e';
+    }
+    if (r === 'repeater') {
       var h = getHealthFor(pubkey);
       if (h) {
         if (h.status === 'online' || h.online === 1) return '#22c55e';
@@ -657,7 +698,7 @@
       }
       return '#ef4444';
     }
-    return ROLE_COLORS[role] || '#a78bfa';
+    return ROLE_COLORS[r] || '#a78bfa';
   }
 
   // ---- 3D World Custom WebGL Layer (3D Towers, Airborne LOS/Reach, Paper Plane)
@@ -868,7 +909,7 @@
         var elev = cachedNodeElev(key, c) * ex;
         var m = MC.fromLngLat(c, elev);
         var rel = [m.x - origin[0], m.y - origin[1], m.z - origin[2]];
-        var rgb = hexRgb(nodeBeaconColor(role, key, node.name));
+        var rgb = hexRgb(nodeBeaconColor(role, key, node.name, c));
         var isFocused = Boolean(state.focusedKey && key === state.focusedKey);
         pushTower(verts, rel, towerR, towerH, rgb, role === 'repeater', isFocused);
         drawn++;
@@ -1067,7 +1108,11 @@
   function addRoute(pkt) {
     if (!state.prefs.arcsEnabled || document.hidden) return false;
     var route = routeFor(pkt);
-    if (!route) { senderPulse(pkt); return false; }
+    if (!route) {
+      senderPulse(pkt);
+      if (state.tvActive) onTvLivePacket(pkt, null);
+      return false;
+    }
     var now = performance.now();
     if (state.routeSeen.has(route.key) && now - state.routeSeen.get(route.key) < 15000) return false;
     state.routeSeen.set(route.key, now);
@@ -1079,6 +1124,7 @@
     state.routes.push(route);
     if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
     startAnimation();
+    if (state.tvActive) onTvLivePacket(pkt, route);
     return true;
   }
 
@@ -1777,8 +1823,9 @@
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     var key = String(e.key || '').toLowerCase();
     if (key === 'escape') {
-      if (state.flight && state.flight.active) stopFlight();
-      else { stopGlide(); stopTour(); stopOrbit(); }
+      if (state.tvActive) stopTvMode();
+      else if (state.flight && state.flight.active) stopFlight();
+      else { stopGlide(true); stopTour(); stopOrbit(); }
       return;
     }
     if (['w', 'a', 's', 'd', 'q', 'e', 'r', 'f', ' ', 'shift', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].indexOf(key) !== -1) {
@@ -1807,14 +1854,18 @@
       var role = String(node.role || 'unknown').toLowerCase();
       if (!matchesRole(role)) return;
       var key = nodeKey(node);
+      var offSchema = isOffSchemaNode(role, node.name, coord);
+      var dispName = String(node.name || key.slice(0, 10));
       features.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: coord },
         properties: {
           key: key,
-          name: String(node.name || key.slice(0, 10)),
+          name: (offSchema ? '⚠ ' : '') + dispName,
+          rawName: dispName,
           role: role,
-          color: nodeBeaconColor(role, key, node.name)
+          offSchema: offSchema,
+          color: nodeBeaconColor(role, key, node.name, coord)
         }
       });
     });
@@ -2324,9 +2375,15 @@
         ? '<a class="cs3d-pop-link" href="#/health/' + encodeURIComponent(props.key) + '">Health →</a>'
         : '';
 
+      var rawName = props.rawName || props.name;
+      var offSchemaBadge = isOffSchemaNode(props.role, rawName, coord)
+        ? '<a class="cs3d-schema-badge" href="' + SCHEMA_WIKI_URL + '" target="_blank" rel="noopener" title="Ortsfeste Knoten heißen AT-&lt;Bezirkskennzeichen&gt;-&lt;Name&gt; (z.B. AT-SP-Goldeck). Klick für Anleitung im Wiki.">⚠ Nicht im Bezirksschema: bitte Namen anpassen</a>'
+        : '';
+
       var wrap = document.createElement('div');
       wrap.innerHTML =
-        '<div class="cs3d-pop-title">' + escHtml(props.name) + '</div>' +
+        '<div class="cs3d-pop-title">' + escHtml(rawName) + '</div>' +
+        offSchemaBadge +
         '<span class="cs3d-pop-badge" style="background:' + roleColor + '33;color:#fff;border:1px solid ' + roleColor + ';">' + escHtml(props.role) + '</span>' +
         '<div class="cs3d-pop-meta">' +
           escHtml(shortKey) + '…<br>' +
@@ -2661,15 +2718,437 @@
     if (!el) return;
     if (!state.prefs.schemaCheck) {
       el.classList.remove('visible');
+      el.innerHTML = '';
       return;
     }
-    var ok = 0, bad = 0;
+    var ok = 0, offList = [];
     state.nodes.forEach(function (n) {
-      if (String(n.role || '').toLowerCase() !== 'repeater') return;
-      if (isSchemaCompliant(n.name)) ok++; else bad++;
+      var r = String(n.role || '').toLowerCase();
+      if (r !== 'repeater' && r !== 'room') return;
+      var c = coordinates(n);
+      if (!c) return;
+      if (isOffSchemaNode(r, n.name, c)) offList.push(n);
+      else ok++;
     });
+    offList.sort(function (a, b) { return String(a.name || '').localeCompare(String(b.name || '')); });
     el.classList.add('visible');
-    el.innerHTML = 'Grün = konform (<strong>' + ok + '</strong>) · Pink = abweichend (<strong>' + bad + '</strong>)';
+    var listHtml = offList.length
+      ? ('<div class="cs3d-schema-list">' + offList.map(function (n, idx) {
+          return '<button type="button" data-cs3d-schema-jump="' + idx + '">⚠ ' + escHtml(n.name || nodeKey(n).slice(0, 10)) + '</button>';
+        }).join('') + '</div>')
+      : '<div style="margin-top:4px;color:#86efac;">Alle erfassten Knoten in Kärnten sind konform!</div>';
+    el.innerHTML =
+      '<div>🟢 Konform: <strong>' + ok + '</strong> · ⚠ Abweichend: <strong style="color:#f5c542">' + offList.length + '</strong></div>' +
+      listHtml;
+    el.querySelectorAll('[data-cs3d-schema-jump]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var n = offList[Number(btn.getAttribute('data-cs3d-schema-jump'))];
+        if (n) flyToNode(n, false);
+      });
+    });
+  }
+
+  // ---- ORF-Wetterpanorama / Mesh-TV Mode & Chill Music Player ------------
+  var TV_EMBED_KEY = 'cs3d_tv_embed_url_v1';
+  var TV_RADIO_STREAMS = [
+    { name: 'SomaFM Groove Salad', url: 'https://ice1.somafm.com/groovesalad-128-mp3' },
+    { name: 'SomaFM Drone Zone', url: 'https://ice1.somafm.com/dronezone-128-mp3' },
+    { name: 'SomaFM Space Station', url: 'https://ice1.somafm.com/spacestation-128-mp3' }
+  ];
+
+  function toStreamingEmbedUrl(raw) {
+    var u = String(raw || '').trim();
+    if (!u) return '';
+    // Spotify: open.spotify.com/(playlist|album|track|artist|episode)/ID
+    var sp = u.match(/open\.spotify\.com\/(?:intl-[a-z]{2}\/)?(playlist|album|track|artist|episode)\/([A-Za-z0-9]+)/i);
+    if (sp) return 'https://open.spotify.com/embed/' + sp[1].toLowerCase() + '/' + sp[2] + '?utm_source=generator&theme=0';
+    // YouTube playlist: list=ID
+    var ytp = u.match(/[?&]list=([A-Za-z0-9_-]+)/);
+    var ytv = u.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/live\/)([A-Za-z0-9_-]{11})/);
+    if (ytv) {
+      return 'https://www.youtube-nocookie.com/embed/' + ytv[1] + '?autoplay=1' + (ytp ? ('&list=' + ytp[1]) : '');
+    }
+    if (ytp) {
+      return 'https://www.youtube-nocookie.com/embed/videoseries?list=' + ytp[1] + '&autoplay=1';
+    }
+    if (/^https:\/\/(open\.spotify\.com\/embed|www\.youtube(-nocookie)?\.com\/embed|w\.soundcloud\.com\/player)/i.test(u)) {
+      return u;
+    }
+    return '';
+  }
+
+  function stopTvAudio() {
+    var a = state.tvAudio;
+    if (a.timer) { clearInterval(a.timer); a.timer = null; }
+    if (a.ctx) { try { a.ctx.close(); } catch (_) {} a.ctx = null; a.gain = null; }
+    if (a.el) { try { a.el.pause(); a.el.src = ''; } catch (_) {} a.el = null; }
+    a.playing = false;
+    a.mode = 'off';
+    if (state.tvEl) {
+      var wrap = state.tvEl.querySelector('[data-cs3d-tv-embed]');
+      if (wrap) { wrap.innerHTML = ''; wrap.classList.remove('visible'); }
+    }
+    updateTvAudioUi();
+  }
+
+  function startTvAmbientSynth() {
+    stopTvAudio();
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    var ctx = new AC();
+    var master = ctx.createGain();
+    master.gain.value = state.tvAudio.volume * 0.22;
+    var filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 680;
+    filter.connect(master);
+    master.connect(ctx.destination);
+
+    // Warm Alpine "Wetterpanorama" major-9th chords
+    var chords = [
+      [174.61, 220.00, 261.63, 329.63, 392.00], // Fmaj9
+      [130.81, 196.00, 246.94, 293.66, 329.63], // Cmaj9
+      [220.00, 261.63, 329.63, 392.00, 493.88], // Am9
+      [196.00, 246.94, 293.66, 329.63, 440.00]  // G6/9
+    ];
+    var ci = 0;
+    function playChord() {
+      if (!state.tvAudio.ctx) return;
+      var now = ctx.currentTime;
+      var notes = chords[ci % chords.length];
+      ci++;
+      notes.forEach(function (freq, idx) {
+        var osc = ctx.createOscillator();
+        var g = ctx.createGain();
+        osc.type = idx % 2 === 0 ? 'sine' : 'triangle';
+        osc.frequency.value = freq;
+        osc.detune.value = (idx - 2) * 3.5;
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.linearRampToValueAtTime(0.14 / notes.length, now + 2.2);
+        g.gain.setValueAtTime(0.12 / notes.length, now + 5.2);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 8.0);
+        osc.connect(g);
+        g.connect(filter);
+        osc.start(now);
+        osc.stop(now + 8.2);
+      });
+    }
+    state.tvAudio.ctx = ctx;
+    state.tvAudio.gain = master;
+    state.tvAudio.mode = 'synth';
+    state.tvAudio.playing = true;
+    playChord();
+    state.tvAudio.timer = setInterval(playChord, 6800);
+    updateTvAudioUi();
+  }
+
+  function startTvRadio(url) {
+    stopTvAudio();
+    var el = new Audio(url);
+    el.crossOrigin = 'anonymous';
+    el.volume = state.tvAudio.volume;
+    el.play().catch(function () {});
+    state.tvAudio.el = el;
+    state.tvAudio.radioUrl = url;
+    state.tvAudio.mode = 'radio';
+    state.tvAudio.playing = true;
+    updateTvAudioUi();
+  }
+
+  function startTvEmbed(rawUrl) {
+    var emb = toStreamingEmbedUrl(rawUrl);
+    if (!emb || !state.tvEl) return false;
+    stopTvAudio();
+    try { localStorage.setItem(TV_EMBED_KEY, rawUrl); } catch (_) {}
+    state.tvAudio.embedUrl = emb;
+    state.tvAudio.mode = 'embed';
+    state.tvAudio.playing = true;
+    var wrap = state.tvEl.querySelector('[data-cs3d-tv-embed]');
+    if (wrap) {
+      var isSpotify = emb.indexOf('spotify.com') !== -1;
+      wrap.innerHTML =
+        '<iframe src="' + escHtml(emb) + '" width="100%" height="' + (isSpotify ? '152' : '168') + '" ' +
+        'frameborder="0" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>';
+      wrap.classList.add('visible');
+    }
+    updateTvAudioUi();
+    return true;
+  }
+
+  function updateTvAudioUi() {
+    if (!state.tvEl) return;
+    var a = state.tvAudio;
+    var btn = state.tvEl.querySelector('[data-cs3d-tv-audio-toggle]');
+    if (btn) {
+      btn.textContent = a.playing ? (a.mode === 'synth' ? '🎵 Ambient AN' : (a.mode === 'radio' ? '📻 Radio AN' : '🎧 Stream AN')) : '🔇 Musik';
+      btn.classList.toggle('active', a.playing);
+    }
+    state.tvEl.querySelectorAll('[data-cs3d-tv-src]').forEach(function (b) {
+      var src = b.getAttribute('data-cs3d-tv-src');
+      var on = (src === 'synth' && a.mode === 'synth') || (src === a.radioUrl && a.mode === 'radio');
+      b.classList.toggle('active', on);
+    });
+  }
+
+  function updateTvClockAndStats() {
+    if (!state.tvEl || !state.tvActive) return;
+    var now = Date.now();
+    state.tvPktTimes = state.tvPktTimes.filter(function (t) { return now - t < 60000; });
+    var d = new Date();
+    var hh = String(d.getHours()).padStart(2, '0');
+    var mm = String(d.getMinutes()).padStart(2, '0');
+    var ss = String(d.getSeconds()).padStart(2, '0');
+    var clk = state.tvEl.querySelector('[data-cs3d-tv-clock]');
+    if (clk) clk.textContent = hh + ':' + mm + ':' + ss;
+    var meta = state.tvEl.querySelector('[data-cs3d-tv-meta]');
+    if (meta) meta.textContent = state.nodes.size + ' Nodes · ' + state.tvPktTimes.length + ' pkts/min';
+  }
+
+  function updateTvTicker() {
+    if (!state.tvEl || !state.tvActive) return;
+    var track = state.tvEl.querySelector('[data-cs3d-tv-ticker]');
+    if (!track) return;
+    var onlineRpts = 0, totalRpts = 0;
+    state.health.forEach(function (h) {
+      totalRpts++;
+      if (h.status === 'online' || h.online === 1) onlineRpts++;
+    });
+    var items = [];
+    if (totalRpts > 0) items.push('🟢 Health: ' + onlineRpts + '/' + totalRpts + ' Repeater online');
+    items.push('📡 ' + state.nodes.size + ' Mesh-Nodes aktiv in der 3D-Ansicht');
+    state.tvTickerItems.slice(0, 5).forEach(function (it) { items.push(it); });
+    if (state.tvTickerItems.length === 0) {
+      items.push('🏔 CarinthiaMesh Alpen-Panorama · Warte auf Live-Pakete…');
+    }
+    track.textContent = items.join('   •   ');
+  }
+
+  function setTvLowerThird(badgeText, badgeColor, titleText, subText, quoteText) {
+    if (!state.tvEl) return;
+    var box = state.tvEl.querySelector('[data-cs3d-tv-lower]');
+    if (!box) return;
+    box.innerHTML =
+      '<div class="cs3d-tv-l-top">' +
+        '<span class="cs3d-tv-badge" style="background:' + escHtml(badgeColor) + '33;border-color:' + escHtml(badgeColor) + ';color:#fff;">' + escHtml(badgeText) + '</span>' +
+        '<span class="cs3d-tv-l-title">' + escHtml(titleText) + '</span>' +
+      '</div>' +
+      (subText ? ('<div class="cs3d-tv-l-sub">' + escHtml(subText) + '</div>') : '') +
+      (quoteText ? ('<div class="cs3d-tv-l-quote">„' + escHtml(quoteText) + '“</div>') : '');
+  }
+
+  function resolveNodeNameNear(coord) {
+    if (!coord) return null;
+    var best = null, bestD = 800;
+    state.nodes.forEach(function (n) {
+      var c = coordinates(n);
+      if (!c) return;
+      var d = haversine(coord, c);
+      if (d < bestD) { bestD = d; best = n.name || nodeKey(n).slice(0, 8); }
+    });
+    return best;
+  }
+
+  function onTvLivePacket(pkt, route) {
+    if (!state.tvActive || !pkt) return;
+    var nowMs = Date.now();
+    state.tvPktTimes.push(nowMs);
+    updateTvClockAndStats();
+
+    var typeName = packetType(pkt);
+    var color = typeColor(typeName);
+    var payload = (pkt.decoded && pkt.decoded.payload) || {};
+    var sender = payload.name || payload.sender || payload.senderName || '';
+    if (!sender && payload.pubKey) {
+      var sn = state.nodes.get(payload.pubKey) || state.nodes.get(String(payload.pubKey).toLowerCase());
+      if (sn && sn.name) sender = sn.name;
+    }
+    var hopNames = [];
+    var totalKm = 0;
+    if (route && route.coords && route.coords.length >= 2) {
+      for (var i = 0; i < route.coords.length; i++) {
+        if (i > 0) totalKm += haversine(route.coords[i - 1], route.coords[i]) / 1000;
+        var nm = resolveNodeNameNear(route.coords[i]);
+        if (nm && hopNames[hopNames.length - 1] !== nm) hopNames.push(nm);
+      }
+    }
+    var title = sender || (hopNames[0] || 'Mesh-Node');
+    if (hopNames.length >= 2) {
+      title = hopNames.slice(0, 4).join(' → ');
+    }
+    var metaParts = [];
+    if (route && route.coords && route.coords.length >= 2) {
+      metaParts.push((route.coords.length - 1) + (route.coords.length === 2 ? ' Hop' : ' Hops'));
+      if (totalKm > 0.2) metaParts.push(totalKm.toFixed(1) + ' km');
+    }
+    var snr = pkt.snr != null ? pkt.snr : pkt.rxSnr;
+    var rssi = pkt.rssi != null ? pkt.rssi : pkt.rxRssi;
+    if (snr != null && isFinite(snr)) metaParts.push('SNR ' + Number(snr).toFixed(1) + ' dB');
+    if (rssi != null && isFinite(rssi)) metaParts.push(Math.round(rssi) + ' dBm');
+
+    var msgRaw = '';
+    if (typeName === 'GRP_TXT' || typeName === 'TXT_MSG') {
+      msgRaw = String(payload.text || payload.message || payload.body || (pkt.decoded && pkt.decoded.text) || '').trim();
+      if (msgRaw.length > 140) msgRaw = msgRaw.slice(0, 137) + '…';
+    }
+
+    setTvLowerThird(typeName, color, title, metaParts.join(' · '), msgRaw);
+    var tickEntry = '[' + typeName + '] ' + title + (totalKm > 0.2 ? (' (' + totalKm.toFixed(1) + ' km)') : '');
+    state.tvTickerItems.unshift(tickEntry);
+    if (state.tvTickerItems.length > 8) state.tvTickerItems.pop();
+    updateTvTicker();
+
+    // Auto-Director: glide smoothly to watch interesting live routes (with 12s cooldown)
+    if (route && route.coords && route.coords.length >= 2 && !state.isFlying && (nowMs - state.tvLastFollowTs > 12000)) {
+      state.tvLastFollowTs = nowMs;
+      if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
+      var a = route.coords[0], b = route.coords[route.coords.length - 1];
+      var midLng = a[0] * 0.4 + b[0] * 0.6;
+      var midLat = a[1] * 0.4 + b[1] * 0.6;
+      var z = totalKm < 15 ? 12.1 : (totalKm < 45 ? 11.2 : 10.3);
+      stopOrbit();
+      glideTo(midLng, midLat, z, 72, state.map.getBearing(), 3200, function (endTs) {
+        if (!state.tvActive) return;
+        startOrbit(endTs);
+        state.tvIdleTimer = setTimeout(nextTvSummit, 14000);
+      }, true);
+    }
+  }
+
+  function nextTvSummit() {
+    if (!state.tvActive || !state.map) return;
+    if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
+    if (!state.tourStops.length) {
+      var keywords = ['koralpe', 'petzen', 'dobratsch', 'gerlitzen', 'klippitz', 'magdalensberg', 'ulrichsberg', 'pölling'];
+      var picks = [];
+      keywords.forEach(function (kw) {
+        state.nodes.forEach(function (n) {
+          if (picks.indexOf(n) !== -1) return;
+          if (String(n.role || '').toLowerCase() !== 'repeater') return;
+          if (String(n.name || '').toLowerCase().indexOf(kw) !== -1 && coordinates(n)) picks.push(n);
+        });
+      });
+      if (!picks.length) {
+        state.nodes.forEach(function (n) {
+          if (picks.length < 6 && String(n.role || '').toLowerCase() === 'repeater' && coordinates(n)) picks.push(n);
+        });
+      }
+      state.tourStops = picks;
+    }
+    if (!state.tourStops.length) return;
+    var node = state.tourStops[state.tourIdx % state.tourStops.length];
+    state.tourIdx++;
+    var coord = coordinates(node);
+    var key = nodeKey(node);
+    var elev = coord ? Math.round(cachedNodeElev(key, coord)) : 0;
+    var h = getHealthFor(key);
+    var sub = [];
+    if (elev > 0) sub.push(elev + ' m Seehöhe');
+    if (h && h.batt_mv) sub.push((h.batt_mv / 1000).toFixed(2) + ' V' + (h.batt_pct != null ? (' (' + Math.round(h.batt_pct) + '%)') : ''));
+    if (h && h.temp_c != null) sub.push(Number(h.temp_c).toFixed(1) + ' °C');
+    setTvLowerThird('PANORAMA', '#8b5cf6', '🏔 ' + (node.name || key.slice(0, 10)), sub.join(' · ') || 'CarinthiaMesh Gipfel-Repeater', '');
+    updateTvTicker();
+    flyToNode(node, true, function () {
+      if (!state.tvActive) return;
+      state.tvIdleTimer = setTimeout(nextTvSummit, 13500);
+    });
+  }
+
+  function buildTvUi(parent) {
+    if (state.tvEl) state.tvEl.remove();
+    var savedEmbed = '';
+    try { savedEmbed = localStorage.getItem(TV_EMBED_KEY) || ''; } catch (_) {}
+    var el = document.createElement('div');
+    el.className = 'cs3d-tv-overlay';
+    el.innerHTML =
+      '<div class="cs3d-tv-bug">' +
+        '<div class="cs3d-tv-bug-top"><span class="cs3d-tv-live-dot"></span><strong>CARINTHIAMESH</strong><span>PANORAMA</span></div>' +
+        '<div class="cs3d-tv-bug-sub"><span data-cs3d-tv-clock>--:--:--</span> · <span data-cs3d-tv-meta>-- Nodes</span></div>' +
+      '</div>' +
+      '<div class="cs3d-tv-controls" data-cs3d-tv-controls>' +
+        '<button type="button" data-cs3d-tv-audio-toggle>🔇 Musik</button>' +
+        '<button type="button" data-cs3d-tv-next title="Nächster Gipfel">Gipfel ▸</button>' +
+        '<button type="button" class="cs3d-tv-exit" data-cs3d-tv-exit>✕ TV aus</button>' +
+        '<div class="cs3d-tv-music-panel" data-cs3d-tv-music-panel>' +
+          '<div class="cs3d-tv-music-head"><span>🎵 Panorama-Musik</span><input type="range" min="0" max="1" step="0.05" value="' + state.tvAudio.volume + '" data-cs3d-tv-vol title="Lautstärke"></div>' +
+          '<div class="cs3d-tv-music-grid">' +
+            '<button type="button" data-cs3d-tv-src="synth">🏔 Alpine Ambient (Synth)</button>' +
+            TV_RADIO_STREAMS.map(function (s) {
+              return '<button type="button" data-cs3d-tv-src="' + escHtml(s.url) + '">📻 ' + escHtml(s.name) + '</button>';
+            }).join('') +
+            '<button type="button" data-cs3d-tv-preset-lofi>🎧 Lofi Girl (YouTube)</button>' +
+            '<button type="button" data-cs3d-tv-src="off">⏹ Stumm</button>' +
+          '</div>' +
+          '<div class="cs3d-tv-embed-row">' +
+            '<input type="url" placeholder="Spotify / YouTube Playlist-Link einfügen…" value="' + escHtml(savedEmbed) + '" data-cs3d-tv-url>' +
+            '<button type="button" data-cs3d-tv-load-url>Play</button>' +
+          '</div>' +
+          '<div class="cs3d-tv-embed-box" data-cs3d-tv-embed></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="cs3d-tv-lower" data-cs3d-tv-lower></div>' +
+      '<div class="cs3d-tv-ticker"><div class="cs3d-tv-ticker-track" data-cs3d-tv-ticker>🏔 CarinthiaMesh Alpen-Panorama…</div></div>';
+
+    var panel = el.querySelector('[data-cs3d-tv-music-panel]');
+    el.querySelector('[data-cs3d-tv-audio-toggle]').addEventListener('click', function () {
+      panel.classList.toggle('open');
+    });
+    el.querySelector('[data-cs3d-tv-next]').addEventListener('click', nextTvSummit);
+    el.querySelector('[data-cs3d-tv-exit]').addEventListener('click', stopTvMode);
+    el.querySelector('[data-cs3d-tv-vol]').addEventListener('input', function (e) {
+      state.tvAudio.volume = Number(e.target.value) || 0;
+      if (state.tvAudio.el) state.tvAudio.el.volume = state.tvAudio.volume;
+      if (state.tvAudio.gain) state.tvAudio.gain.gain.value = state.tvAudio.volume * 0.22;
+    });
+    el.querySelectorAll('[data-cs3d-tv-src]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var src = b.getAttribute('data-cs3d-tv-src');
+        if (src === 'off') stopTvAudio();
+        else if (src === 'synth') startTvAmbientSynth();
+        else startTvRadio(src);
+      });
+    });
+    el.querySelector('[data-cs3d-tv-preset-lofi]').addEventListener('click', function () {
+      var lofiUrl = 'https://www.youtube.com/watch?v=jfKfPfyJRdk';
+      var inp = el.querySelector('[data-cs3d-tv-url]');
+      if (inp) inp.value = lofiUrl;
+      startTvEmbed(lofiUrl);
+    });
+    el.querySelector('[data-cs3d-tv-load-url]').addEventListener('click', function () {
+      var inp = el.querySelector('[data-cs3d-tv-url]');
+      if (inp && inp.value.trim()) startTvEmbed(inp.value.trim());
+    });
+
+    parent.appendChild(el);
+    state.tvEl = el;
+    updateTvAudioUi();
+  }
+
+  function startTvMode() {
+    if (!state.active || !state.map || state.tvActive) return;
+    stopTour();
+    stopOrbit();
+    if (state.flight && state.flight.active) stopFlight();
+    if (state.popup) { state.popup.remove(); state.popup = null; }
+    state.tvActive = true;
+    state.prefs.arcsEnabled = true;
+    document.body.classList.add('cs3d-tv');
+    buildTvUi(state.stage);
+    updateTvClockAndStats();
+    updateTvTicker();
+    state.tvClockTimer = setInterval(updateTvClockAndStats, 1000);
+    nextTvSummit();
+  }
+
+  function stopTvMode() {
+    if (!state.tvActive) return;
+    state.tvActive = false;
+    if (state.tvClockTimer) { clearInterval(state.tvClockTimer); state.tvClockTimer = null; }
+    if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
+    stopTvAudio();
+    stopGlide(true);
+    stopOrbit();
+    if (state.tvEl) { state.tvEl.remove(); state.tvEl = null; }
+    document.body.classList.remove('cs3d-tv');
   }
 
   function buildDock(parent) {
@@ -2700,6 +3179,7 @@
           '<button type="button" class="cs3d-btn" data-cs3d-orbit>Orbit</button>' +
         '</div>' +
         '<div class="cs3d-actions">' +
+          '<button type="button" class="cs3d-btn" data-cs3d-tv>📺 Panorama TV</button>' +
           '<button type="button" class="cs3d-btn" data-cs3d-demo>Mesh Demo</button>' +
         '</div>' +
         '<div class="cs3d-row">' +
@@ -2834,6 +3314,10 @@
     dock.querySelector('[data-cs3d-orbit]').addEventListener('click', function () {
       if (state.orbitActive) stopOrbit();
       else startOrbit();
+    });
+    dock.querySelector('[data-cs3d-tv]').addEventListener('click', function () {
+      if (state.tvActive) stopTvMode();
+      else startTvMode();
     });
     dock.querySelector('[data-cs3d-demo]').addEventListener('click', function () {
       state.returnHash = location.hash || '#/3d';
@@ -3058,6 +3542,9 @@
         setLoaderProgress(100, 'Bereit!');
         refreshElevCache(true);
         hideLoader();
+        if (/[?&]tv=1\b/i.test(location.hash || '')) {
+          setTimeout(function () { if (state.active && !state.tvActive) startTvMode(); }, 600);
+        }
       }
     } catch (error) {
       console.error('[corescope-3d] could not start 3D map', error);
@@ -3077,6 +3564,7 @@
     if (state.elevRefreshTimer) { clearTimeout(state.elevRefreshTimer); state.elevRefreshTimer = null; }
     state.elevCache.clear();
     if (state.wasdRaf) { cancelAnimationFrame(state.wasdRaf); state.wasdRaf = null; }
+    stopTvMode();
     stopFlight();
     stopDemo();
     stopTour();

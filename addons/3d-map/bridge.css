@@ -1011,3 +1011,307 @@ body.cs3d-fullscreen {
     bottom: calc(14px + env(safe-area-inset-bottom, 0px)) !important;
   }
 }
+
+
+/* ---- CarinthiaMesh Naming Schema Badge & Clickable List ---------------- */
+.cs3d-schema-badge {
+  display: inline-block;
+  margin: 2px 0 6px 0;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #f5c542 !important;
+  border: 1px solid #f5c542;
+  background: rgba(245, 197, 66, 0.14);
+  text-decoration: none;
+}
+.cs3d-schema-badge:hover {
+  background: rgba(245, 197, 66, 0.26);
+}
+.cs3d-schema-list {
+  margin-top: 6px;
+  max-height: 130px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cs3d-schema-list button {
+  text-align: left;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 197, 66, 0.35);
+  background: rgba(245, 197, 66, 0.10);
+  color: #fde68a;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cs3d-schema-list button:hover {
+  background: rgba(245, 197, 66, 0.24);
+}
+
+/* ---- ORF-Wetterpanorama / Mesh-TV Broadcast HUD ------------------------ */
+body.cs3d-tv .cs3d-dock,
+body.cs3d-tv .cs3d-topbar,
+body.cs3d-tv .cs3d-exit-pill,
+body.cs3d-tv .cs3d-tour-hud,
+body.cs3d-tv .maplibregl-ctrl-bottom-left {
+  display: none !important;
+}
+
+.cs3d-tv-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 25;
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  color: #f8fafc;
+}
+
+/* Top-left broadcast bug */
+.cs3d-tv-bug {
+  position: absolute;
+  top: max(18px, env(safe-area-inset-top));
+  left: max(18px, env(safe-area-inset-left));
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: rgba(11, 10, 28, 0.78);
+  border: 1px solid rgba(167, 139, 250, 0.38);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+.cs3d-tv-bug-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  letter-spacing: 0.08em;
+}
+.cs3d-tv-bug-top span:last-child {
+  font-size: 11px;
+  color: #a78bfa;
+  font-weight: 700;
+}
+.cs3d-tv-live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 10px #ef4444;
+  animation: cs3d-tv-pulse 1.8s ease-in-out infinite;
+}
+@keyframes cs3d-tv-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.cs3d-tv-bug-sub {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Top-right controls + music drawer */
+.cs3d-tv-controls {
+  position: absolute;
+  top: max(18px, env(safe-area-inset-top));
+  right: max(18px, env(safe-area-inset-right));
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 7px;
+  pointer-events: auto;
+  max-width: min(92vw, 340px);
+}
+.cs3d-tv-controls > button {
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.4);
+  background: rgba(15, 13, 36, 0.82);
+  color: #f3f0ff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+}
+.cs3d-tv-controls > button.active {
+  background: rgba(16, 185, 129, 0.85);
+  border-color: #6ee7b7;
+  color: #fff;
+}
+.cs3d-tv-controls > button.cs3d-tv-exit {
+  background: rgba(124, 58, 237, 0.85);
+}
+
+.cs3d-tv-music-panel {
+  display: none;
+  width: 100%;
+  margin-top: 6px;
+  padding: 11px 12px;
+  border-radius: 14px;
+  background: rgba(13, 11, 32, 0.92);
+  border: 1px solid rgba(167, 139, 250, 0.42);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+}
+.cs3d-tv-music-panel.open {
+  display: block;
+}
+.cs3d-tv-music-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+.cs3d-tv-music-head input[type="range"] {
+  width: 100px;
+  accent-color: #8b5cf6;
+}
+.cs3d-tv-music-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.cs3d-tv-music-grid button {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(167, 139, 250, 0.3);
+  background: rgba(30, 27, 68, 0.78);
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.cs3d-tv-music-grid button.active {
+  background: rgba(16, 185, 129, 0.3);
+  border-color: #34d399;
+  color: #fff;
+}
+.cs3d-tv-embed-row {
+  display: flex;
+  gap: 6px;
+}
+.cs3d-tv-embed-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  background: rgba(10, 9, 24, 0.85);
+  color: #f8fafc;
+  font-size: 11.5px;
+}
+.cs3d-tv-embed-row button {
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(125, 211, 252, 0.55);
+  background: #2563eb;
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.cs3d-tv-embed-box {
+  display: none;
+  margin-top: 8px;
+  border-radius: 10px;
+  overflow: hidden;
+}
+.cs3d-tv-embed-box.visible {
+  display: block;
+}
+
+/* Bottom-left TV Lower-Third ("Bauchbinde") */
+.cs3d-tv-lower {
+  position: absolute;
+  left: max(18px, env(safe-area-inset-left));
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 40px);
+  max-width: min(92vw, 560px);
+  padding: 12px 16px;
+  border-radius: 14px;
+  border-left: 4px solid #8b5cf6;
+  background: linear-gradient(135deg, rgba(13, 11, 34, 0.88), rgba(22, 18, 52, 0.82));
+  border-top: 1px solid rgba(167, 139, 250, 0.32);
+  border-right: 1px solid rgba(167, 139, 250, 0.25);
+  border-bottom: 1px solid rgba(167, 139, 250, 0.25);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+}
+.cs3d-tv-l-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.cs3d-tv-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #8b5cf6;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+}
+.cs3d-tv-l-title {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: #ffffff;
+}
+.cs3d-tv-l-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+.cs3d-tv-l-quote {
+  margin-top: 7px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  font-size: 13px;
+  font-style: italic;
+  color: #e0f2fe;
+}
+
+/* Bottom TV Ticker */
+.cs3d-tv-ticker {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: max(0px, env(safe-area-inset-bottom));
+  height: 30px;
+  background: rgba(9, 8, 24, 0.88);
+  border-top: 1px solid rgba(167, 139, 250, 0.32);
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  padding: 0 16px;
+}
+.cs3d-tv-ticker-track {
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 680px) {
+  .cs3d-tv-lower {
+    right: max(12px, env(safe-area-inset-right));
+    left: max(12px, env(safe-area-inset-left));
+    padding: 10px 12px;
+  }
+  .cs3d-tv-l-title {
+    font-size: 13.5px;
+  }
+  .cs3d-tv-music-grid {
+    grid-template-columns: 1fr;
+  }
+}
