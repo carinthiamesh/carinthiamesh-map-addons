@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.18';
+  var BRIDGE_VERSION = '2026-12-16.19';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -30,9 +30,11 @@
 
   function isLowPowerDevice() {
     if (isMobileViewport()) return true;
+    var isTouchMobile = /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent || '');
+    if (!isTouchMobile) return false;
     var cores = Number(navigator.hardwareConcurrency || 8);
     var mem = Number(navigator.deviceMemory || 8);
-    return (cores > 0 && cores <= 4) || (mem > 0 && mem <= 4);
+    return (cores > 0 && cores <= 6) || (mem > 0 && mem <= 4);
   }
 
   var MOODS = {
@@ -57,7 +59,7 @@
       tiles: [TERRAIN_TILES],
       tileSize: 256,
       minzoom: 0,
-      maxzoom: 12,
+      maxzoom: isLowPowerDevice() ? 12 : 14,
       encoding: 'terrarium'
     };
     sources[sourceId] = {
@@ -2657,7 +2659,7 @@
         tiles: [TERRAIN_TILES],
         tileSize: 256,
         minzoom: 0,
-        maxzoom: 12,
+        maxzoom: isLowPowerDevice() ? 12 : 14,
         encoding: 'terrarium'
       });
     }
@@ -3456,35 +3458,28 @@
   function nextTvSummit() {
     if (!state.tvActive || !state.map) return;
     if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
-    if (!state.tourStops.length) {
-      var keywords = ['koralpe', 'petzen', 'dobratsch', 'gerlitzen', 'klippitz', 'magdalensberg', 'ulrichsberg', 'pölling'];
-      var picks = [];
-      keywords.forEach(function (kw) {
-        state.nodes.forEach(function (n) {
-          if (picks.indexOf(n) !== -1) return;
-          if (String(n.role || '').toLowerCase() !== 'repeater') return;
-          if (String(n.name || '').toLowerCase().indexOf(kw) !== -1 && coordinates(n)) picks.push(n);
-        });
-      });
-      if (!picks.length) {
-        state.nodes.forEach(function (n) {
-          if (picks.length < 6 && String(n.role || '').toLowerCase() === 'repeater' && coordinates(n)) picks.push(n);
-        });
-      }
-      state.tourStops = picks;
-    }
-    if (!state.tourStops.length) return;
-    var node = state.tourStops[state.tourIdx % state.tourStops.length];
-    state.tourIdx++;
-    var coord = coordinates(node);
+    // Pick ANY repeater across the entire map (Carinthia, Styria, Slovenia, Vienna, Slovakia, Italy, ...)
+    var allRpts = [];
+    state.nodes.forEach(function (n) {
+      if (String(n.role || '').toLowerCase() === 'repeater' && coordinates(n)) allRpts.push(n);
+    });
+    if (!allRpts.length) return;
+    if (!state.tvVisitedRpts) state.tvVisitedRpts = [];
+    var pool = allRpts.filter(function (n) { return state.tvVisitedRpts.indexOf(nodeKey(n)) === -1; });
+    if (!pool.length) { state.tvVisitedRpts = []; pool = allRpts; }
+    var node = pool[Math.floor(Math.random() * pool.length)];
     var key = nodeKey(node);
+    state.tvVisitedRpts.push(key);
+    if (state.tvVisitedRpts.length > 25) state.tvVisitedRpts.shift();
+
+    var coord = coordinates(node);
     var elev = coord ? Math.round(cachedNodeElev(key, coord)) : 0;
     var h = getHealthFor(key);
     var sub = [];
     if (elev > 0) sub.push(elev + ' m Seehöhe');
     if (h && h.batt_mv) sub.push((h.batt_mv / 1000).toFixed(2) + ' V' + (h.batt_pct != null ? (' (' + Math.round(h.batt_pct) + '%)') : ''));
     if (h && h.temp_c != null) sub.push(Number(h.temp_c).toFixed(1) + ' °C');
-    setTvLowerThird('PANORAMA', '#8b5cf6', '🏔 ' + (node.name || key.slice(0, 10)), sub.join(' · ') || 'CarinthiaMesh Gipfel-Repeater', '');
+    setTvLowerThird('PANORAMA', '#8b5cf6', '🏔 ' + (node.name || key.slice(0, 10)), sub.join(' · ') || 'MeshCore Repeater Panorama', '');
     updateTvTicker();
     if (coord) {
       stopOrbit();
@@ -3492,14 +3487,21 @@
       prewarmPointTiles(coord, state.prefs.basemap);
       var driftRate = 1.8;
       state.tvNextReadyAt = Date.now() + 11500;
-      glideTo(coord[0], coord[1], 12.2, 62, state.map.getBearing(), 3200, function (endTs) {
+      glideTo(coord[0], coord[1], 12.2, 62, state.map.getBearing(), 3400, function (endTs) {
         if (!state.tvActive) return;
-        setTvSummitCallout(coord, '🏔 ' + (node.name || key.slice(0, 10)), sub.join(' · '));
+        var freshElev = Math.round(groundElevation(coord));
+        var subArr = [];
+        if (freshElev > 0) subArr.push(freshElev + ' m Seehöhe');
+        if (h && h.batt_mv) subArr.push((h.batt_mv / 1000).toFixed(2) + ' V' + (h.batt_pct != null ? (' (' + Math.round(h.batt_pct) + '%)') : ''));
+        if (h && h.temp_c != null) subArr.push(Number(h.temp_c).toFixed(1) + ' °C');
+        var subTxt = subArr.join(' · ') || 'MeshCore Repeater Panorama';
+        setTvLowerThird('PANORAMA', '#8b5cf6', '🏔 ' + (node.name || key.slice(0, 10)), subTxt, '');
+        setTvSummitCallout(coord, '🏔 ' + (node.name || key.slice(0, 10)), subTxt);
         startTvSweep(driftRate, endTs);
         setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 180);
-        state.tvIdleTimer = setTimeout(nextTvSummit, 16000);
+        state.tvIdleTimer = setTimeout(nextTvSummit, 14000);
         if (state.tvQueueTimer) clearTimeout(state.tvQueueTimer);
-        state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, 9000);
+        state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, 8500);
       }, driftRate, cachedNodeElev(key, coord));
     }
   }
@@ -3614,8 +3616,8 @@
     setTvLowerThird('PANORAMA', '#8b5cf6', '📡 Warte auf 3+ Hop Live-Pakete…', 'Verfolgt automatisch weite Multi-Hop-Routen', '');
     pollTvPackets();
     state.tvPollTimer = setInterval(pollTvPackets, 4500);
-    // Idle fallback only if no 3+ hop packet arrives within 12s
-    state.tvIdleTimer = setTimeout(nextTvSummit, 12000);
+    // Idle fallback if no 3+ hop packet arrives within 6s -> start exploring repeaters right away!
+    state.tvIdleTimer = setTimeout(nextTvSummit, 6000);
   }
 
   function stopTvMode() {
