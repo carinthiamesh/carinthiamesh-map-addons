@@ -1362,12 +1362,19 @@ body.cs3d-tv-idle-ui .cs3d-stage {
 .cs3d-tv-ticker-track {
   display: inline-flex;
   align-items: center;
+  width: max-content;
   white-space: nowrap;
   font-size: 11.5px;
   font-weight: 600;
   color: #e2e8f0;
   will-change: transform;
-  animation: cs3d-tv-marquee 34s linear infinite;
+  animation: cs3d-tv-marquee 42s linear infinite;
+}
+.cs3d-tv-ticker-group {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  min-width: 100vw;
 }
 .cs3d-tk-item {
   display: inline-flex;
@@ -1413,6 +1420,9 @@ body.cs3d-tv-idle-ui .cs3d-stage {
 
 
 /* ---- 3D Pinned Summit Callout & Flying Packet Tag ---------------------- */
+.cs3d-3d-callout-wrap {
+  pointer-events: none;
+}
 .cs3d-3d-callout {
   padding: 7px 12px;
   border-radius: 12px;

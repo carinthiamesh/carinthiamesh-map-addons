@@ -111,7 +111,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.27';
+  var BRIDGE_VERSION = '2026-12-16.28';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -3430,11 +3430,11 @@
     var latestH = null, latestHTs = 0;
     state.health.forEach(function (h) {
       totalRpts++;
-      if (h.status === 'online' || h.online === 1) onlineRpts++;
-      var tsVal = Number(h.ts || h.updated_at || h.last_seen || 0);
-      if (typeof h.ts === 'string') tsVal = Date.parse(h.ts) || tsVal;
-      if (typeof h.updated_at === 'string') tsVal = Date.parse(h.updated_at) || tsVal;
-      if (tsVal > latestHTs) { latestHTs = tsVal; latestH = h; }
+      var isOn = (h.status === 'online' || h.online === 1);
+      if (isOn) onlineRpts++;
+      var rawTs = h.last_seen || h.updated_at || h.ts || 0;
+      var tsVal = (typeof rawTs === 'string') ? (Date.parse(rawTs) || 0) : Number(rawTs || 0);
+      if (isOn && tsVal > latestHTs) { latestHTs = tsVal; latestH = h; }
     });
     if (statsEl) {
       var pills = [];
@@ -3458,10 +3458,14 @@
       segs.push('<span class="cs3d-tk-item"><span class="cs3d-tk-tag cs3d-tk-hlth">HEALTH</span>' + escHtml(hName + (hParts.length ? (' (' + hParts.join(' · ') + ')') : ' · online')) + '</span>');
     }
     segs.push('<span class="cs3d-tk-item"><span class="cs3d-tk-tag cs3d-tk-net">MESH</span>CarinthiaMesh 869.618 MHz · SF8 · Live 3D Panorama</span>');
-    var html = segs.join('<span class="cs3d-tk-sep">◆</span>');
-    if (track.getAttribute('data-sig') !== html) {
-      track.setAttribute('data-sig', html);
-      track.innerHTML = html + '<span class="cs3d-tk-sep">◆</span>' + html;
+    var single = segs.join('<span class="cs3d-tk-sep">◆</span>');
+    // Repeat items inside each half so even short feeds fill wide monitors 100% seamlessly
+    var half = single + '<span class="cs3d-tk-sep">◆</span>' + single + '<span class="cs3d-tk-sep">◆</span>';
+    if (track.getAttribute('data-sig') !== single) {
+      track.setAttribute('data-sig', single);
+      track.innerHTML =
+        '<div class="cs3d-tv-ticker-group">' + half + '</div>' +
+        '<div class="cs3d-tv-ticker-group">' + half + '</div>';
     }
   }
 
@@ -3479,10 +3483,12 @@
     state.tvCalloutKey = hideKey || null;
     applyTvLabelSpotlight(true, state.tvCalloutKey);
     var el = document.createElement('div');
-    el.className = 'cs3d-3d-callout';
+    el.className = 'cs3d-3d-callout-wrap';
     el.innerHTML =
-      '<div class="cs3d-3d-callout-title">' + escHtml(title) + '</div>' +
-      (sub ? ('<div class="cs3d-3d-callout-sub">' + escHtml(sub) + '</div>') : '');
+      '<div class="cs3d-3d-callout">' +
+        '<div class="cs3d-3d-callout-title">' + escHtml(title) + '</div>' +
+        (sub ? ('<div class="cs3d-3d-callout-sub">' + escHtml(sub) + '</div>') : '') +
+      '</div>';
     state.tvSummitMarker = new state.maplibregl.Marker({ element: el, anchor: 'bottom', offset: [0, -24] })
       .setLngLat(coord)
       .addTo(state.map);
@@ -3955,6 +3961,15 @@
     // Start live packet poller immediately (3+ hops only!)
     setTvLowerThird('PANORAMA', '#8b5cf6', '📡 Warte auf 3+ Hop Live-Pakete…', 'Verfolgt automatisch weite Multi-Hop-Routen', '');
     pollTvPackets();
+    // Pre-fetch latest Public channel message so ticker shows PUBLIC immediately
+    fetch('/api/packets?limit=15&type=GRP_TXT', { credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (b) {
+        var arr = Array.isArray(b && b.packets) ? b.packets : [];
+        for (var j = arr.length - 1; j >= 0; j--) trackTvFeedPacket(arr[j]);
+        updateTvTicker();
+      })
+      .catch(function () {});
     state.tvPollTimer = setInterval(pollTvPackets, 4500);
     // Idle fallback if no 3+ hop packet arrives within 6s -> start exploring repeaters right away!
     state.tvIdleTimer = setTimeout(nextTvSummit, 6000);
