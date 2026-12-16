@@ -111,7 +111,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.24';
+  var BRIDGE_VERSION = '2026-12-16.25';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -859,10 +859,14 @@
     '  vec2 d = gl_PointCoord - vec2(0.5);',
     '  float dist = length(d) * 2.0;',
     '  if (dist > 1.0) discard;',
-    '  float halo = exp(-dist * dist * 5.0) * 0.85;',
-    '  float core = smoothstep(0.36, 0.08, dist);',
-    '  vec3 col = mix(v_rgb, vec3(1.0), core * 0.85);',
-    '  float alpha = clamp(halo + core, 0.0, 1.0);',
+    '  float halo = exp(-dist * dist * 4.2) * 0.85;',
+    '  float body = smoothstep(0.54, 0.34, dist);',
+    '  float core = smoothstep(0.30, 0.08, dist);',
+    '  float shadow = smoothstep(0.68, 0.48, dist) * (1.0 - body) * 0.72;',
+    '  vec3 col = mix(v_rgb, vec3(0.04, 0.04, 0.10), shadow);',
+    '  col = mix(col, v_rgb * 1.15, body);',
+    '  col = mix(col, vec3(1.0), core * 0.9);',
+    '  float alpha = clamp(halo + body * 0.95 + shadow * 0.7, 0.0, 1.0);',
     '  gl_FragColor = vec4(col * alpha, alpha);',
     '}'
   ].join('\n');
@@ -1041,6 +1045,7 @@
 
       this.staticBuf = gl.createBuffer();
       this.beaconBuf = gl.createBuffer();
+      this.spotBuf = gl.createBuffer();
       this.dynBuf = gl.createBuffer();
       this.staticCount = 0;
       this.beaconCount = 0;
@@ -1052,6 +1057,7 @@
     onRemove: function (map, gl) {
       if (this.staticBuf) gl.deleteBuffer(this.staticBuf);
       if (this.beaconBuf) gl.deleteBuffer(this.beaconBuf);
+      if (this.spotBuf) gl.deleteBuffer(this.spotBuf);
       if (this.dynBuf) gl.deleteBuffer(this.dynBuf);
       if (this.vao) gl.deleteVertexArray(this.vao);
       if (this.program) gl.deleteProgram(this.program);
@@ -1144,7 +1150,10 @@
       }
 
       var hasPulses = Boolean(state.prefs.arcsEnabled && state.pulses.length > 0 && currentQuality() !== 'ultra');
-      if (this.beaconCount === 0 && this.staticCount === 0 && !hasPulses) return;
+      var focusNode = state.focusedKey ? state.nodes.get(state.focusedKey) : null;
+      var focusCoord = focusNode ? coordinates(focusNode) : null;
+      var activeRoute = (state.tvFeaturedRoute && state.routes.indexOf(state.tvFeaturedRoute) !== -1) ? state.tvFeaturedRoute : null;
+      if (this.beaconCount === 0 && this.staticCount === 0 && !hasPulses && !focusCoord && !activeRoute) return;
 
       var matrix = args && args.defaultProjectionData ? args.defaultProjectionData.mainMatrix
         : (args && args.modelViewProjectionMatrix) || args;
@@ -1193,8 +1202,8 @@
         gl.disableVertexAttribArray(this.baCol);
       }
 
-      // 3. Draw expanding 3D WebGL Hop Pulse Rings (ZERO GeoJSON setData() / ZERO terrain drape re-bake!)
-      if (hasPulses) {
+      // 3. Draw expanding 3D WebGL Hop Pulse Rings + Focus Spotlight Target Ring (ZERO GeoJSON drape!)
+      if (hasPulses || focusCoord) {
         gl.useProgram(this.program);
         gl.disable(gl.DEPTH_TEST);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -1204,33 +1213,61 @@
         var pOrigin = this.staticOrigin;
         var pCenter = state.map.getCenter();
         var pmScale = MC.fromLngLat([pCenter.lng, pCenter.lat], 0).meterInMercatorCoordinateUnits();
-        var pScaleFactor = Math.max(0.8, Math.min(6.0, Math.pow(2, 11.4 - zoom) * 0.8));
+        var pScaleFactor = Math.max(0.75, Math.min(6.0, Math.pow(2, 11.4 - zoom) * 0.8));
         var pVerts = [];
-        var segs = isLowPowerDevice() ? 12 : 16;
-        for (var pi = 0; pi < state.pulses.length; pi++) {
-          var p = state.pulses[pi];
-          var pt = (nowP - p.born) / PULSE_MS;
-          if (pt < 0 || pt >= 1) continue;
-          var pease = 1 - Math.pow(1 - pt, 3);
-          var pRgb = p.rgb || (p.rgb = hexRgb(p.hex));
-          var pAlpha = (1 - pt) * 0.85;
-          var pElev = (p.elev != null ? p.elev : (p.elev = groundElevation(p.coord) + 35)) * ex;
-          var pm = MC.fromLngLat(p.coord, pElev);
-          var px = pm.x - pOrigin[0], py = pm.y - pOrigin[1], pz = pm.z - pOrigin[2];
-          var rOut = (140 + 780 * pease) * pScaleFactor * pmScale;
-          var rIn = Math.max(0, rOut - 75 * pScaleFactor * pmScale);
-          var col = [pRgb[0], pRgb[1], pRgb[2], pAlpha];
+        var segs = isLowPowerDevice() ? 16 : 24;
+        function pushRing(cx, cy, cz, rIn, rOut, col) {
           for (var si = 0; si < segs; si++) {
             var a0 = (si / segs) * Math.PI * 2;
             var a1 = ((si + 1) / segs) * Math.PI * 2;
             var c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
             pushQuad(pVerts,
-              [px + c0 * rIn, py + s0 * rIn, pz],
-              [px + c0 * rOut, py + s0 * rOut, pz],
-              [px + c1 * rOut, py + s1 * rOut, pz],
-              [px + c1 * rIn, py + s1 * rIn, pz],
+              [cx + c0 * rIn, cy + s0 * rIn, cz],
+              [cx + c0 * rOut, cy + s0 * rOut, cz],
+              [cx + c1 * rOut, cy + s1 * rOut, cz],
+              [cx + c1 * rIn, cy + s1 * rIn, cz],
               col
             );
+          }
+        }
+        if (hasPulses) {
+          for (var pi = 0; pi < state.pulses.length; pi++) {
+            var p = state.pulses[pi];
+            var pt = (nowP - p.born) / PULSE_MS;
+            if (pt < 0 || pt >= 1) continue;
+            var pease = 1 - Math.pow(1 - pt, 3);
+            var pRgb = p.rgb || (p.rgb = hexRgb(p.hex));
+            var pAlpha = (1 - pt) * 0.85;
+            var pElev = (p.elev != null ? p.elev : (p.elev = groundElevation(p.coord) + 35)) * ex;
+            var pm = MC.fromLngLat(p.coord, pElev);
+            var rOut = (140 + 780 * pease) * pScaleFactor * pmScale;
+            var rIn = Math.max(0, rOut - 75 * pScaleFactor * pmScale);
+            pushRing(pm.x - pOrigin[0], pm.y - pOrigin[1], pm.z - pOrigin[2], rIn, rOut, [pRgb[0], pRgb[1], pRgb[2], pAlpha]);
+          }
+        }
+        if (focusCoord) {
+          var fRole = String(focusNode.role || 'unknown').toLowerCase();
+          var fRgb = hexRgb(nodeBeaconColor(fRole, state.focusedKey, focusNode.name, focusCoord));
+          var fElev = (cachedNodeElev(state.focusedKey, focusCoord) + 32) * ex;
+          var fm = MC.fromLngLat(focusCoord, fElev);
+          var fx = fm.x - pOrigin[0], fy = fm.y - pOrigin[1], fz = fm.z - pOrigin[2];
+          // High-contrast dark backing ring + crisp luminous inner target ring (razor-sharp on bright satellite!)
+          var fBaseR = 190 * pScaleFactor * pmScale;
+          var fThick = 46 * pScaleFactor * pmScale;
+          pushRing(fx, fy, fz, Math.max(0, fBaseR - fThick * 1.45), fBaseR + fThick * 1.45, [0.03, 0.04, 0.10, 0.62]);
+          pushRing(fx, fy, fz, Math.max(0, fBaseR - fThick * 0.7), fBaseR + fThick * 0.7, [0.95, 0.98, 1.0, 0.95]);
+          if (currentQuality() !== 'ultra') {
+            var cyc = (nowP % 2200) / 2200;
+            var easeC = 1 - Math.pow(1 - cyc, 3);
+            var prOut = (220 + 720 * easeC) * pScaleFactor * pmScale;
+            var prIn = Math.max(0, prOut - 65 * pScaleFactor * pmScale);
+            var pCol = [
+              Math.min(1, fRgb[0] * 0.65 + 0.35),
+              Math.min(1, fRgb[1] * 0.65 + 0.45),
+              Math.min(1, fRgb[2] * 0.65 + 0.55),
+              (1 - cyc) * 0.85
+            ];
+            pushRing(fx, fy, fz, prIn, prOut, pCol);
           }
         }
         if (pVerts.length > 0) {
@@ -1244,6 +1281,49 @@
         gl.enable(gl.DEPTH_TEST);
         gl.disableVertexAttribArray(this.aPos);
         gl.disableVertexAttribArray(this.aCol);
+      }
+
+      // 4. Draw Spotlight Super-Beacons (focused node & active TV route hops) on top with DEPTH_TEST off so they NEVER clip into peaks!
+      if (focusCoord || activeRoute) {
+        var spotVerts = [];
+        var sOrigin = this.staticOrigin;
+        if (focusCoord) {
+          var sRole = String(focusNode.role || 'unknown').toLowerCase();
+          var sRgb = hexRgb(nodeBeaconColor(sRole, state.focusedKey, focusNode.name, focusCoord));
+          var sElev = (cachedNodeElev(state.focusedKey, focusCoord) + 34) * ex;
+          var sm = MC.fromLngLat(focusCoord, sElev);
+          spotVerts.push(sm.x - sOrigin[0], sm.y - sOrigin[1], sm.z - sOrigin[2], sRgb[0], sRgb[1], sRgb[2], 34.0);
+        }
+        if (activeRoute && activeRoute.coords && activeRoute.coords.length) {
+          var aRgb = activeRoute.rgb || hexRgb(activeRoute.hex || '#38bdf8');
+          for (var ai = 0; ai < activeRoute.coords.length; ai++) {
+            var ac = activeRoute.coords[ai];
+            var aElev = (groundElevation(ac) + 34) * ex;
+            var am = MC.fromLngLat(ac, aElev);
+            spotVerts.push(am.x - sOrigin[0], am.y - sOrigin[1], am.z - sOrigin[2], aRgb[0], aRgb[1], aRgb[2], 25.0);
+          }
+        }
+        if (spotVerts.length > 0) {
+          gl.useProgram(this.bProg);
+          gl.disable(gl.DEPTH_TEST);
+          gl.depthMask(false);
+          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          var sDpr = targetPixelRatio();
+          var sZoom = Math.max(0.85, Math.min(1.35, 0.72 + (zoom - 7.5) * 0.11));
+          gl.enableVertexAttribArray(this.baPos);
+          gl.enableVertexAttribArray(this.baCol);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.spotBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(spotVerts), gl.DYNAMIC_DRAW);
+          gl.vertexAttribPointer(this.baPos, 3, gl.FLOAT, false, stride, 0);
+          gl.vertexAttribPointer(this.baCol, 4, gl.FLOAT, false, stride, 12);
+          gl.uniformMatrix4fv(this.buMat, false, mvpOrigin);
+          gl.uniform1f(this.buScale, sDpr * sZoom);
+          gl.drawArrays(gl.POINTS, 0, spotVerts.length / 7);
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthMask(true);
+          gl.disableVertexAttribArray(this.baPos);
+          gl.disableVertexAttribArray(this.baCol);
+        }
       }
 
       if (this.vao) gl.bindVertexArray(null);
@@ -1672,38 +1752,48 @@
     return { type: 'FeatureCollection', features: features };
   }
 
+  function needsWorldAnim() {
+    return Boolean(
+      (state.prefs.arcsEnabled && (state.routes.length || state.pulses.length)) ||
+      (state.focusedKey && currentQuality() !== 'ultra')
+    );
+  }
+
   function startAnimation() {
-    if (!state.raf && state.map && state.prefs.arcsEnabled && !document.hidden) {
+    if (!state.raf && state.map && !document.hidden && needsWorldAnim()) {
       state.raf = requestAnimationFrame(tick);
     }
   }
 
   function tick(ts) {
     state.raf = null;
-    if (!state.map || !state.prefs.arcsEnabled || document.hidden) return;
-    var frameBudget = currentQuality() === 'ultra' ? 33 : ARC_FRAME_MS;
+    if (!state.map || document.hidden || !needsWorldAnim()) return;
+    var hasArcs = Boolean(state.prefs.arcsEnabled && (state.routes.length || state.pulses.length));
+    var frameBudget = (currentQuality() === 'ultra' || !hasArcs) ? 33 : ARC_FRAME_MS;
     if (ts - state.lastArcFrame < frameBudget) {
       state.raf = requestAnimationFrame(tick);
       return;
     }
     state.lastArcFrame = ts;
     var now = performance.now(), finished = [];
-    state.routes = state.routes.filter(function (r) {
-      var t = routeTiming(r, now);
-      var reached = Math.floor(t.head + 1e-6);
-      while (r.pulsed < reached) {
-        r.pulsed++;
-        state.pulses.push({ coord: r.coords[r.pulsed], hex: r.hex, born: now });
+    if (hasArcs) {
+      state.routes = state.routes.filter(function (r) {
+        var t = routeTiming(r, now);
+        var reached = Math.floor(t.head + 1e-6);
+        while (r.pulsed < reached) {
+          r.pulsed++;
+          state.pulses.push({ coord: r.coords[r.pulsed], hex: r.hex, born: now });
+        }
+        if (t.done) { finished.push(r); return false; }
+        return true;
+      });
+      if (finished.length) dropRoutes(finished);
+      if (state.pulses.length > 0) {
+        state.pulses = state.pulses.filter(function (p) { return (now - p.born) < PULSE_MS; });
       }
-      if (t.done) { finished.push(r); return false; }
-      return true;
-    });
-    if (finished.length) dropRoutes(finished);
-    if (state.pulses.length > 0) {
-      state.pulses = state.pulses.filter(function (p) { return (now - p.born) < PULSE_MS; });
     }
     state.map.triggerRepaint();
-    if (state.routes.length || state.pulses.length) state.raf = requestAnimationFrame(tick);
+    if (needsWorldAnim()) state.raf = requestAnimationFrame(tick);
   }
 
   // ---- Airborne 3D Line of Sight (LOS) + Fresnel SVG ---------------------
@@ -2475,6 +2565,8 @@
 
     var key = nodeKey(node);
     state.focusedKey = key || null;
+    markWorldDirty();
+    startAnimation();
     clearReach();
 
     var cur = state.map.getCenter();
@@ -2792,6 +2884,9 @@
 
       if (state.popup) state.popup.remove();
       var popKey = props.key;
+      state.focusedKey = popKey;
+      markWorldDirty();
+      startAnimation();
       state.popup = new state.maplibregl.Popup({ closeButton: true, maxWidth: '280px', offset: 12 })
         .setLngLat(coord)
         .setDOMContent(wrap)
@@ -3324,36 +3419,53 @@
   function clearTvCallouts() {
     if (state.tvSummitMarker) { try { state.tvSummitMarker.remove(); } catch (_) {} state.tvSummitMarker = null; }
     state.tvFeaturedRoute = null;
+    state.tvCalloutKey = null;
+    if (state.tvActive) applyTvLabelSpotlight(true, null);
     if (state.tvPktTagEl) state.tvPktTagEl.style.opacity = '0';
   }
 
-  function setTvSummitCallout(coord, title, sub) {
+  function setTvSummitCallout(coord, title, sub, hideKey) {
     clearTvCallouts();
     if (!state.map || !state.maplibregl || !coord) return;
+    state.tvCalloutKey = hideKey || null;
+    applyTvLabelSpotlight(true, state.tvCalloutKey);
     var el = document.createElement('div');
     el.className = 'cs3d-3d-callout';
     el.innerHTML =
       '<div class="cs3d-3d-callout-title">' + escHtml(title) + '</div>' +
       (sub ? ('<div class="cs3d-3d-callout-sub">' + escHtml(sub) + '</div>') : '');
-    state.tvSummitMarker = new state.maplibregl.Marker({ element: el, anchor: 'bottom', offset: [0, -22] })
+    state.tvSummitMarker = new state.maplibregl.Marker({ element: el, anchor: 'bottom', offset: [0, -24] })
       .setLngLat(coord)
       .addTo(state.map);
   }
 
-  function applyTvLabelSpotlight(dimmed) {
+  function applyTvLabelSpotlight(dimmed, hiddenKey) {
     if (!state.map || !state.map.getLayer('cs3d-node-labels')) return;
     try {
+      function mkRoleCase(rptVal, otherVal) {
+        if (hiddenKey) {
+          return ['case',
+            ['==', ['get', 'key'], hiddenKey], 0,
+            ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], rptVal,
+            otherVal
+          ];
+        }
+        return ['case',
+          ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], rptVal,
+          otherVal
+        ];
+      }
       state.map.setPaintProperty('cs3d-node-labels', 'text-opacity', dimmed
         ? [
             'interpolate', ['linear'], ['zoom'],
-            9.2, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.34, 0],
-            12.0, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.55, 0]
+            9.2, mkRoleCase(0.32, 0),
+            12.0, mkRoleCase(0.52, 0)
           ]
         : [
             'interpolate', ['linear'], ['zoom'],
-            9.2, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.72, 0],
-            11.4, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.96, 0],
-            12.3, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.98, 0.82]
+            9.2, mkRoleCase(0.72, 0),
+            11.4, mkRoleCase(0.96, 0),
+            12.3, mkRoleCase(0.98, 0.82)
           ]);
     } catch (_) {}
   }
@@ -3560,7 +3672,9 @@
     var targetElev = groundElevation([midLng, midLat]) || 550;
 
     // Seamless continuous-rotation easeTo() handoff (no map.stop() glitch!)
+    state.focusedKey = null;
     clearTvCallouts();
+    markWorldDirty();
     glideTo(midLng, midLat, z, pitch, state.map.getBearing(), glideDur, function (endTs) {
       if (!state.tvActive || !state.active) return;
       // Step 2: Camera is in position -> launch the complete 3D hop-by-hop arc + 3D flying packet tag!
@@ -3644,11 +3758,15 @@
     if (coord) {
       stopOrbit();
       stopTvSweep();
+      state.focusedKey = key;
+      markWorldDirty();
+      startAnimation();
       prewarmPointTiles(coord, state.prefs.basemap);
       var driftRate = 1.8;
       state.tvNextReadyAt = Date.now() + 11500;
       glideTo(coord[0], coord[1], 12.2, 62, state.map.getBearing(), 3400, function (endTs) {
         if (!state.tvActive) return;
+        state.focusedKey = key;
         var freshElev = Math.round(groundElevation(coord));
         var subArr = [];
         if (freshElev > 0) subArr.push(freshElev + ' m Seehöhe');
@@ -3656,8 +3774,9 @@
         if (h && h.temp_c != null) subArr.push(Number(h.temp_c).toFixed(1) + ' °C');
         var subTxt = subArr.join(' · ') || 'MeshCore Repeater Panorama';
         setTvLowerThird('PANORAMA', '#8b5cf6', '🏔 ' + (node.name || key.slice(0, 10)), subTxt, '');
-        setTvSummitCallout(coord, '🏔 ' + (node.name || key.slice(0, 10)), subTxt);
+        setTvSummitCallout(coord, '🏔 ' + (node.name || key.slice(0, 10)), subTxt, key);
         startTvSweep(driftRate, endTs);
+        startAnimation();
         setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 180);
         state.tvIdleTimer = setTimeout(nextTvSummit, 14000);
         if (state.tvQueueTimer) clearTimeout(state.tvQueueTimer);
@@ -3803,8 +3922,10 @@
     state.tvStageMap.forEach(function (e) { if (e && e.timer) clearTimeout(e.timer); });
     state.tvStageMap.clear();
     state.tvQueue = [];
+    state.focusedKey = null;
     clearTvCallouts();
-    applyTvLabelSpotlight(false);
+    applyTvLabelSpotlight(false, null);
+    markWorldDirty();
     stopTvAudio();
     stopGlide(true);
     stopOrbit();
