@@ -111,7 +111,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.26';
+  var BRIDGE_VERSION = '2026-12-16.27';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -3424,6 +3424,7 @@
   function updateTvTicker() {
     if (!state.tvEl || !state.tvActive) return;
     var track = state.tvEl.querySelector('[data-cs3d-tv-ticker]');
+    var statsEl = state.tvEl.querySelector('[data-cs3d-tv-footer-stats]');
     if (!track) return;
     var onlineRpts = 0, totalRpts = 0;
     var latestH = null, latestHTs = 0;
@@ -3435,25 +3436,33 @@
       if (typeof h.updated_at === 'string') tsVal = Date.parse(h.updated_at) || tsVal;
       if (tsVal > latestHTs) { latestHTs = tsVal; latestH = h; }
     });
-    var items = [];
+    if (statsEl) {
+      var pills = [];
+      if (totalRpts > 0) pills.push('<span class="cs3d-tv-fstat cs3d-tv-fstat-ok">● ' + onlineRpts + '/' + totalRpts + ' RPT</span>');
+      pills.push('<span class="cs3d-tv-fstat">' + state.nodes.size + ' Nodes</span>');
+      pills.push('<span class="cs3d-tv-fstat">' + state.tvPktTimes.length + '/min</span>');
+      statsEl.innerHTML = pills.join('');
+    }
+    var segs = [];
     if (state.tvLastPublicMsg) {
-      items.push('💬 Public: ' + state.tvLastPublicMsg);
+      segs.push('<span class="cs3d-tk-item"><span class="cs3d-tk-tag cs3d-tk-pub">PUBLIC</span>' + escHtml(state.tvLastPublicMsg) + '</span>');
     }
     if (state.tvLastAdvert) {
-      items.push('📡 Letzter Advert: ' + state.tvLastAdvert);
+      segs.push('<span class="cs3d-tk-item"><span class="cs3d-tk-tag cs3d-tk-adv">ADVERT</span>' + escHtml(state.tvLastAdvert) + '</span>');
     }
     if (latestH) {
       var hParts = [];
-      if (latestH.batt_mv) hParts.push((latestH.batt_mv / 1000).toFixed(2) + 'V' + (latestH.batt_pct != null ? (' ' + Math.round(latestH.batt_pct) + '%') : ''));
+      if (latestH.batt_mv) hParts.push((latestH.batt_mv / 1000).toFixed(2) + 'V' + (latestH.batt_pct != null ? (' · ' + Math.round(latestH.batt_pct) + '%') : ''));
       if (latestH.temp_c != null) hParts.push(Number(latestH.temp_c).toFixed(1) + '°C');
       var hName = latestH.name || (latestH.pubkey ? latestH.pubkey.slice(0, 8) : 'Repeater');
-      items.push('💚 Letzter Health-Check: ' + hName + (hParts.length ? (' (' + hParts.join(' · ') + ')') : ' · online'));
+      segs.push('<span class="cs3d-tk-item"><span class="cs3d-tk-tag cs3d-tk-hlth">HEALTH</span>' + escHtml(hName + (hParts.length ? (' (' + hParts.join(' · ') + ')') : ' · online')) + '</span>');
     }
-    if (totalRpts > 0) {
-      items.push('🟢 Health: ' + onlineRpts + '/' + totalRpts + ' Repeater online');
+    segs.push('<span class="cs3d-tk-item"><span class="cs3d-tk-tag cs3d-tk-net">MESH</span>CarinthiaMesh 869.618 MHz · SF8 · Live 3D Panorama</span>');
+    var html = segs.join('<span class="cs3d-tk-sep">◆</span>');
+    if (track.getAttribute('data-sig') !== html) {
+      track.setAttribute('data-sig', html);
+      track.innerHTML = html + '<span class="cs3d-tk-sep">◆</span>' + html;
     }
-    items.push('🏔 ' + state.nodes.size + ' Mesh-Nodes aktiv · CarinthiaMesh Panorama');
-    track.textContent = items.join('   •   ');
   }
 
   function clearTvCallouts() {
@@ -3514,6 +3523,12 @@
     if (!state.tvEl) return;
     var box = state.tvEl.querySelector('[data-cs3d-tv-lower]');
     if (!box) return;
+    var sig = badgeText + '|' + titleText + '|' + (subText || '') + '|' + (quoteText || '');
+    if (box.getAttribute('data-sig') === sig) return;
+    box.setAttribute('data-sig', sig);
+    box.style.setProperty('--tv-accent', badgeColor || '#8b5cf6');
+    box.classList.remove('cs3d-tv-lower-anim');
+    void box.offsetWidth;
     box.innerHTML =
       '<div class="cs3d-tv-l-top">' +
         '<span class="cs3d-tv-badge" style="background:' + escHtml(badgeColor) + '33;border-color:' + escHtml(badgeColor) + ';color:#fff;">' + escHtml(badgeText) + '</span>' +
@@ -3521,6 +3536,7 @@
       '</div>' +
       (subText ? ('<div class="cs3d-tv-l-sub">' + escHtml(subText) + '</div>') : '') +
       (quoteText ? ('<div class="cs3d-tv-l-quote">„' + escHtml(quoteText) + '“</div>') : '');
+    box.classList.add('cs3d-tv-lower-anim');
   }
 
   function resolveNodeNameNear(coord) {
@@ -3705,8 +3721,8 @@
     var jumpKm = haversine([curC.lng, curC.lat], [midLng, midLat]) / 1000;
     var glideDur = Math.max(3200, Math.min(5200, Math.round(2600 + jumpKm * 18 + Math.abs(z - curZ) * 420)));
     var estTravelMs = HOP_MS * Math.max(2, route.coords.length - 1);
-    var holdMs = 2400;
-    var pauseAfterFadeMs = 3500;
+    var holdMs = 800;
+    var pauseAfterFadeMs = 300;
     var driftRate = 1.8;
     state.tvNextReadyAt = Date.now() + glideDur + estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
     var targetElev = groundElevation([midLng, midLat]) || 550;
@@ -3739,7 +3755,7 @@
       setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 250);
       var totalShowMs = estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
       state.tvNextReadyAt = Date.now() + totalShowMs;
-      state.tvIdleTimer = setTimeout(nextTvSummit, totalShowMs + 14000);
+      state.tvIdleTimer = setTimeout(nextTvSummit, totalShowMs + 3500);
       if (state.tvQueueTimer) clearTimeout(state.tvQueueTimer);
       state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, totalShowMs + 100);
     }, driftRate, targetElev);
@@ -3861,7 +3877,10 @@
       '</div>' +
       '<div class="cs3d-tv-lower" data-cs3d-tv-lower></div>' +
       '<div class="cs3d-tv-pkt-tag" data-cs3d-tv-pkt-tag></div>' +
-      '<div class="cs3d-tv-ticker"><div class="cs3d-tv-ticker-track" data-cs3d-tv-ticker>🏔 CarinthiaMesh Alpen-Panorama…</div></div>';
+      '<div class="cs3d-tv-ticker">' +
+        '<div class="cs3d-tv-footer-stats" data-cs3d-tv-footer-stats></div>' +
+        '<div class="cs3d-tv-ticker-wrap"><div class="cs3d-tv-ticker-track" data-cs3d-tv-ticker>🏔 CarinthiaMesh Alpen-Panorama…</div></div>' +
+      '</div>';
 
     var panel = el.querySelector('[data-cs3d-tv-music-panel]');
     el.querySelector('[data-cs3d-tv-audio-toggle]').addEventListener('click', function () {
