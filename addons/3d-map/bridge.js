@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.16';
+  var BRIDGE_VERSION = '2026-12-16.17';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -26,6 +26,13 @@
 
   function isMobileViewport() {
     return window.innerWidth <= 680;
+  }
+
+  function isLowPowerDevice() {
+    if (isMobileViewport()) return true;
+    var cores = Number(navigator.hardwareConcurrency || 8);
+    var mem = Number(navigator.deviceMemory || 8);
+    return (cores > 0 && cores <= 4) || (mem > 0 && mem <= 4);
   }
 
   var MOODS = {
@@ -701,6 +708,32 @@
   }
 
   // ---- 3D World Custom WebGL Layer (3D Towers, Airborne LOS/Reach, Paper Plane)
+  var BEACON_VS = [
+    'attribute vec3 a_pos; attribute vec4 a_col;',
+    'uniform mat4 u_matrix; uniform float u_scale;',
+    'varying vec3 v_rgb;',
+    'void main() {',
+    '  gl_Position = u_matrix * vec4(a_pos, 1.0);',
+    '  gl_PointSize = a_col.a * u_scale;',
+    '  v_rgb = a_col.rgb;',
+    '}'
+  ].join('\n');
+
+  var BEACON_FS = [
+    'precision mediump float;',
+    'varying vec3 v_rgb;',
+    'void main() {',
+    '  vec2 d = gl_PointCoord - vec2(0.5);',
+    '  float dist = length(d) * 2.0;',
+    '  if (dist > 1.0) discard;',
+    '  float halo = exp(-dist * dist * 5.0) * 0.85;',
+    '  float core = smoothstep(0.36, 0.08, dist);',
+    '  vec3 col = mix(v_rgb, vec3(1.0), core * 0.85);',
+    '  float alpha = clamp(halo + core, 0.0, 1.0);',
+    '  gl_FragColor = vec4(col * alpha, alpha);',
+    '}'
+  ].join('\n');
+
   var WORLD_VS = [
     'attribute vec3 a_pos; attribute vec4 a_col;',
     'uniform mat4 u_matrix;',
@@ -861,20 +894,35 @@
       this.aPos = gl.getAttribLocation(program, 'a_pos');
       this.aCol = gl.getAttribLocation(program, 'a_col');
       this.uMat = gl.getUniformLocation(program, 'u_matrix');
+
+      var bProg = gl.createProgram();
+      gl.attachShader(bProg, compile(gl, gl.VERTEX_SHADER, BEACON_VS));
+      gl.attachShader(bProg, compile(gl, gl.FRAGMENT_SHADER, BEACON_FS));
+      gl.linkProgram(bProg);
+      if (!gl.getProgramParameter(bProg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(bProg));
+      this.bProg = bProg;
+      this.baPos = gl.getAttribLocation(bProg, 'a_pos');
+      this.baCol = gl.getAttribLocation(bProg, 'a_col');
+      this.buMat = gl.getUniformLocation(bProg, 'u_matrix');
+      this.buScale = gl.getUniformLocation(bProg, 'u_scale');
+
       this.staticBuf = gl.createBuffer();
+      this.beaconBuf = gl.createBuffer();
       this.dynBuf = gl.createBuffer();
       this.staticCount = 0;
+      this.beaconCount = 0;
       this.staticOrigin = [0, 0, 0];
-      this.builtZoomBucket = -99;
       this.builtEx = -1;
       this.vao = typeof gl.createVertexArray === 'function' ? gl.createVertexArray() : null;
       state.worldDirty = true;
     },
     onRemove: function (map, gl) {
       if (this.staticBuf) gl.deleteBuffer(this.staticBuf);
+      if (this.beaconBuf) gl.deleteBuffer(this.beaconBuf);
       if (this.dynBuf) gl.deleteBuffer(this.dynBuf);
       if (this.vao) gl.deleteVertexArray(this.vao);
       if (this.program) gl.deleteProgram(this.program);
+      if (this.bProg) gl.deleteProgram(this.bProg);
     },
     rebuildStatic: function (gl, MC, zoom, ex) {
       var center = state.map.getCenter();
@@ -882,46 +930,29 @@
       var origin = [originM.x, originM.y, originM.z];
       var mScale = originM.meterInMercatorCoordinateUnits();
       var scaleFactor = Math.max(0.75, Math.min(4.0, Math.pow(2, 11.4 - zoom) * 0.72));
-      var towerH = 145 * scaleFactor * mScale;
-      var towerR = 28 * scaleFactor * mScale;
 
+      var beacons = [];
       var verts = [];
-      var maxTowers = isMobileViewport() ? 320 : 650;
-      var drawn = 0;
-      var bounds = state.map.getBounds();
-      var pad = zoom < 9.5 ? 2.2 : 0.65;
-      var minLng = bounds.getWest() - pad, maxLng = bounds.getEast() + pad;
-      var minLat = bounds.getSouth() - pad, maxLat = bounds.getNorth() + pad;
 
-      // 1. 3D Towers & Pins: viewport-culled & repeaters/rooms FIRST -> 100% visible towers at 5x better FPS!
-      function emitNodeTower(node) {
-        if (drawn >= maxTowers) return;
+      // 1. Pure WebGL Glow-Beacons (1 vertex per node -> matches packet glow style, ~40x faster on old tablets!)
+      state.nodes.forEach(function (node) {
         var c = coordinates(node);
-        if (!c || c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat) return;
+        if (!c) return;
         var role = String(node.role || 'unknown').toLowerCase();
         if (!matchesRole(role)) return;
         var key = nodeKey(node);
-        var elev = cachedNodeElev(key, c) * ex;
+        var elev = (cachedNodeElev(key, c) + (role === 'repeater' ? 28 : 14)) * ex;
         var m = MC.fromLngLat(c, elev);
-        var rel = [m.x - origin[0], m.y - origin[1], m.z - origin[2]];
         var rgb = hexRgb(nodeBeaconColor(role, key, node.name, c));
         var isFocused = Boolean(state.focusedKey && key === state.focusedKey);
-        pushTower(verts, rel, towerR, towerH, rgb, role === 'repeater', isFocused, zoom);
-        drawn++;
-      }
-      state.nodes.forEach(function (node) {
-        var r = String(node.role || '').toLowerCase();
-        if (r === 'repeater' || r === 'room') emitNodeTower(node);
-      });
-      state.nodes.forEach(function (node) {
-        var r = String(node.role || '').toLowerCase();
-        if (r !== 'repeater' && r !== 'room') emitNodeTower(node);
+        var ptSize = isFocused ? 24.0 : (role === 'repeater' ? 16.5 : (role === 'room' ? 13.5 : 9.5));
+        beacons.push(m.x - origin[0], m.y - origin[1], m.z - origin[2], rgb[0], rgb[1], rgb[2], ptSize);
       });
 
       // 2. Straight 3D Reach Beams (1 razor-sharp straight segment mast-to-mast!)
       if (state.reachData && state.reachData.links3d) {
         var reachW = 12 * scaleFactor * mScale;
-        var mastOffsetM = Math.max(25, 115 * scaleFactor);
+        var mastOffsetM = Math.max(25, 85 * scaleFactor);
         state.reachData.links3d.forEach(function (lk) {
           var pA = MC.fromLngLat(lk.a, (lk.elevA + mastOffsetM) * ex);
           var pB = MC.fromLngLat(lk.b, (lk.elevB + mastOffsetM) * ex);
@@ -934,7 +965,7 @@
         });
       }
 
-      // 3. Straight 3D Line-of-Sight Laser Beam (mast-to-mast + red impact marker)
+      // 3. Straight 3D Line-of-Sight Laser Beam (mast-to-mast + red impact beacon)
       if (state.losResult) {
         var lr = state.losResult;
         var pLA = MC.fromLngLat(lr.a.coord, (lr.elevA + 18) * ex);
@@ -945,29 +976,15 @@
         ];
         var losCol = lr.clear ? [0.13, 0.94, 0.45, 0.96] : [0.98, 0.22, 0.22, 0.96];
         pushAirRibbon(verts, losPts, 18 * scaleFactor * mScale, losCol);
-
         if (!lr.clear && lr.hitCoord) {
-          var hm = MC.fromLngLat(lr.hitCoord, (lr.hitElev + 20) * ex);
-          pushTower(verts, [hm.x - origin[0], hm.y - origin[1], hm.z - origin[2]], towerR * 1.4, towerH * 1.2, [1.0, 0.15, 0.15], false, false);
+          var hm = MC.fromLngLat(lr.hitCoord, (lr.hitElev + 25) * ex);
+          beacons.push(hm.x - origin[0], hm.y - origin[1], hm.z - origin[2], 1.0, 0.18, 0.18, 26.0);
         }
-      }
-
-      // 4. MeshCore Explainer Demo 3D Beams (straight mast-to-mast / red blocked / green direct)
-      if (state.demoBeams && state.demoBeams.length) {
-        var demoW = 16 * scaleFactor * mScale;
-        state.demoBeams.forEach(function (bm) {
-          var pA = MC.fromLngLat(bm.a, (bm.elevA + 45) * ex);
-          var pB = MC.fromLngLat(bm.b, (bm.elevB + 45) * ex);
-          pushAirRibbon(verts, [
-            [pA.x - origin[0], pA.y - origin[1], pA.z - origin[2]],
-            [pB.x - origin[0], pB.y - origin[1], pB.z - origin[2]]
-          ], demoW * (bm.widthMul || 1.0), bm.colorRgb);
-        });
       }
 
       this.staticOrigin = origin;
       this.staticCount = verts.length / 7;
-      this.builtZoomBucket = Math.round(zoom * 2);
+      this.beaconCount = beacons.length / 7;
       this.builtEx = ex;
       state.worldDirty = false;
 
@@ -975,56 +992,88 @@
         gl.bindBuffer(gl.ARRAY_BUFFER, this.staticBuf);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
       }
+      if (this.beaconCount > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.beaconBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(beacons), gl.STATIC_DRAW);
+      }
     },
     render: function (gl, args) {
       if (!state.map || !state.maplibregl) return;
       var MC = state.maplibregl.MercatorCoordinate;
       var zoom = state.map.getZoom();
       var ex = currentEx();
-      var zoomBucket = Math.round(zoom * 2);
 
-      var needRebuild = (this.staticCount === 0) ||
-        (!state.isFlying && (state.worldDirty || Math.abs(zoomBucket - this.builtZoomBucket) >= 1 || Math.abs(ex - this.builtEx) > 0.001));
+      // ZERO rebuilds during zoom/pan/glide -> only when nodes/health/reach/exaggeration actually change!
+      var needRebuild = (this.beaconCount === 0 && state.nodes.size > 0) ||
+        (!state.isFlying && (state.worldDirty || Math.abs(ex - this.builtEx) > 0.001));
       if (needRebuild) {
         this.rebuildStatic(gl, MC, zoom, ex);
       }
 
-      var hasFlight = Boolean(state.flight && state.flight.active);
       var hasPulses = Boolean(state.prefs.arcsEnabled && state.pulses.length > 0);
-      if (this.staticCount === 0 && !hasFlight && !hasPulses) return;
+      if (this.beaconCount === 0 && this.staticCount === 0 && !hasPulses) return;
 
       var matrix = args && args.defaultProjectionData ? args.defaultProjectionData.mainMatrix
         : (args && args.modelViewProjectionMatrix) || args;
 
       if (this.vao) gl.bindVertexArray(this.vao);
-      gl.useProgram(this.program);
-      gl.enable(gl.DEPTH_TEST);
       gl.disable(gl.CULL_FACE);
       gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
       var stride = 28;
-      gl.enableVertexAttribArray(this.aPos);
-      gl.enableVertexAttribArray(this.aCol);
+      var mvpOrigin = translated(matrix, this.staticOrigin);
 
-      // Draw cached static world VBO in 1 single GPU draw call!
+      // 1. Draw 3D Reach / LOS Ribbons (if any)
       if (this.staticCount > 0) {
+        gl.useProgram(this.program);
+        gl.enable(gl.DEPTH_TEST);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.enableVertexAttribArray(this.aPos);
+        gl.enableVertexAttribArray(this.aCol);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.staticBuf);
         gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, stride, 0);
         gl.vertexAttribPointer(this.aCol, 4, gl.FLOAT, false, stride, 12);
-        gl.uniformMatrix4fv(this.uMat, false, translated(matrix, this.staticOrigin));
+        gl.uniformMatrix4fv(this.uMat, false, mvpOrigin);
         gl.drawArrays(gl.TRIANGLES, 0, this.staticCount);
+        gl.disableVertexAttribArray(this.aPos);
+        gl.disableVertexAttribArray(this.aCol);
       }
 
-      // Draw expanding 3D WebGL Hop Pulse Rings (ZERO GeoJSON setData() / ZERO terrain drape re-bake!)
+      // 2. Draw Glowing WebGL Node Beacons (same luminous halo + white core aesthetic as packet comets!)
+      if (this.beaconCount > 0) {
+        gl.useProgram(this.bProg);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthMask(false);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        var dpr = isLowPowerDevice() ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.5);
+        var zoomScale = Math.max(0.65, Math.min(1.25, 0.58 + (zoom - 7.5) * 0.11));
+        gl.enableVertexAttribArray(this.baPos);
+        gl.enableVertexAttribArray(this.baCol);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.beaconBuf);
+        gl.vertexAttribPointer(this.baPos, 3, gl.FLOAT, false, stride, 0);
+        gl.vertexAttribPointer(this.baCol, 4, gl.FLOAT, false, stride, 12);
+        gl.uniformMatrix4fv(this.buMat, false, mvpOrigin);
+        gl.uniform1f(this.buScale, dpr * zoomScale);
+        gl.drawArrays(gl.POINTS, 0, this.beaconCount);
+        gl.depthMask(true);
+        gl.disableVertexAttribArray(this.baPos);
+        gl.disableVertexAttribArray(this.baCol);
+      }
+
+      // 3. Draw expanding 3D WebGL Hop Pulse Rings (ZERO GeoJSON setData() / ZERO terrain drape re-bake!)
       if (hasPulses) {
+        gl.useProgram(this.program);
+        gl.disable(gl.DEPTH_TEST);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.enableVertexAttribArray(this.aPos);
+        gl.enableVertexAttribArray(this.aCol);
         var nowP = performance.now();
         var pOrigin = this.staticOrigin;
         var pCenter = state.map.getCenter();
         var pmScale = MC.fromLngLat([pCenter.lng, pCenter.lat], 0).meterInMercatorCoordinateUnits();
         var pScaleFactor = Math.max(0.8, Math.min(6.0, Math.pow(2, 11.4 - zoom) * 0.8));
         var pVerts = [];
-        var segs = 16;
+        var segs = isLowPowerDevice() ? 12 : 16;
         for (var pi = 0; pi < state.pulses.length; pi++) {
           var p = state.pulses[pi];
           var pt = (nowP - p.born) / PULSE_MS;
@@ -1052,44 +1101,18 @@
           }
         }
         if (pVerts.length > 0) {
-          gl.disable(gl.DEPTH_TEST);
           gl.bindBuffer(gl.ARRAY_BUFFER, this.dynBuf);
           gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pVerts), gl.DYNAMIC_DRAW);
           gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, stride, 0);
           gl.vertexAttribPointer(this.aCol, 4, gl.FLOAT, false, stride, 12);
-          gl.uniformMatrix4fv(this.uMat, false, translated(matrix, pOrigin));
+          gl.uniformMatrix4fv(this.uMat, false, mvpOrigin);
           gl.drawArrays(gl.TRIANGLES, 0, pVerts.length / 7);
-          gl.enable(gl.DEPTH_TEST);
         }
+        gl.enable(gl.DEPTH_TEST);
+        gl.disableVertexAttribArray(this.aPos);
+        gl.disableVertexAttribArray(this.aCol);
       }
 
-      // Draw Paper-Plane + trail ONLY when actively flying
-      if (hasFlight) {
-        var fl = state.flight;
-        var fm = MC.fromLngLat([fl.lng, fl.lat], fl.alt * ex);
-        var fOrigin = [fm.x, fm.y, fm.z];
-        var mScale = fm.meterInMercatorCoordinateUnits();
-        var dyn = [];
-        pushPaperPlane(dyn, [0, 0, 0], mScale, fl.heading, fl.pitch, fl.bank);
-        if (fl.trail.length > 1) {
-          var tPts = fl.trail.map(function (tp) {
-            var tm = MC.fromLngLat([tp[0], tp[1]], tp[2] * ex);
-            return [tm.x - fOrigin[0], tm.y - fOrigin[1], tm.z - fOrigin[2]];
-          });
-          pushAirRibbon(dyn, tPts, 14 * mScale, [0.22, 0.74, 0.97, 0.65]);
-        }
-        if (dyn.length > 0) {
-          gl.bindBuffer(gl.ARRAY_BUFFER, this.dynBuf);
-          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dyn), gl.DYNAMIC_DRAW);
-          gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, stride, 0);
-          gl.vertexAttribPointer(this.aCol, 4, gl.FLOAT, false, stride, 12);
-          gl.uniformMatrix4fv(this.uMat, false, translated(matrix, fOrigin));
-          gl.drawArrays(gl.TRIANGLES, 0, dyn.length / 7);
-        }
-      }
-
-      gl.disableVertexAttribArray(this.aPos);
-      gl.disableVertexAttribArray(this.aCol);
       if (this.vao) gl.bindVertexArray(null);
     }
   };
@@ -1098,7 +1121,7 @@
   var HOP_MS = 520, HOLD_MS = 2400, FADE_MS = 1400, MAX_ROUTES = 56;
   var PULSE_MS = 1100, TRAIL = 2.4, BASE_ALPHA = 0.22;
 
-  function arcSteps() { return isMobileViewport() ? 16 : 22; }
+  function arcSteps() { return isLowPowerDevice() ? 12 : 20; }
   function typeColor(name) {
     var colors = window.TYPE_COLORS || FALLBACK_COLORS;
     return colors[name] || FALLBACK_COLORS[name] || '#e5e7eb';
@@ -2747,11 +2770,12 @@
           'text-halo-color': 'rgba(10, 8, 28, 0.9)',
           'text-halo-width': 1.4,
           'text-halo-blur': 1.0,
+          // Valid MapLibre top-level interpolate expression (zoom MUST be at top-level!)
           'text-opacity': [
-            'case',
-            ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']],
-            ['interpolate', ['linear'], ['zoom'], 9.2, 0.72, 11.2, 0.96],
-            ['interpolate', ['linear'], ['zoom'], 11.6, 0, 12.4, 0.85]
+            'interpolate', ['linear'], ['zoom'],
+            9.2, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.72, 0],
+            11.4, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.96, 0],
+            12.3, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.98, 0.82]
           ]
         }
       });
@@ -3155,16 +3179,15 @@
     try {
       state.map.setPaintProperty('cs3d-node-labels', 'text-opacity', dimmed
         ? [
-            'case',
-            ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']],
-            ['interpolate', ['linear'], ['zoom'], 9.2, 0.34, 12.0, 0.55],
-            0
+            'interpolate', ['linear'], ['zoom'],
+            9.2, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.34, 0],
+            12.0, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.55, 0]
           ]
         : [
-            'case',
-            ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']],
-            ['interpolate', ['linear'], ['zoom'], 9.2, 0.72, 11.2, 0.96],
-            ['interpolate', ['linear'], ['zoom'], 11.6, 0, 12.4, 0.85]
+            'interpolate', ['linear'], ['zoom'],
+            9.2, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.72, 0],
+            11.4, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.96, 0],
+            12.3, ['case', ['any', ['==', ['get', 'role'], 'repeater'], ['==', ['get', 'role'], 'room']], 0.98, 0.82]
           ]);
     } catch (_) {}
   }
@@ -3950,7 +3973,8 @@
 
       var view = defaultCarinthiaView();
       var initialStyle = styleForBasemap(state.prefs.basemap);
-      var maxPr = isMobileViewport() ? 1.25 : 1.5;
+      var lowPow = isLowPowerDevice();
+      var maxPr = lowPow ? 1.0 : 1.5;
 
       state.map = new maplibregl.Map({
         container: overlay,
@@ -3963,9 +3987,10 @@
         touchPitch: true,
         touchZoomRotate: true,
         dragRotate: true,
+        antialias: !lowPow,
         pixelRatio: Math.min(window.devicePixelRatio || 1, maxPr),
         fadeDuration: 0,
-        maxTileCacheSize: isMobileViewport() ? 256 : 512,
+        maxTileCacheSize: lowPow ? 120 : 420,
         refreshExpiredTiles: false,
         attributionControl: true
       });
@@ -3975,7 +4000,7 @@
 
       state.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
       ['dragstart', 'mousedown', 'touchstart', 'wheel'].forEach(function (ev) {
-        state.map.on(ev, function () { stopGlide(true); stopOrbit(); stopTour(); });
+        state.map.on(ev, function () { stopGlide(true); stopTvSweep(); stopOrbit(); stopTour(); });
       });
       state.map.once('style.load', function () { makeLayers(); });
       state.map.on('load', function () {
