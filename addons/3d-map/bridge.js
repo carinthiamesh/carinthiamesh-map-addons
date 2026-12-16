@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.13';
+  var BRIDGE_VERSION = '2026-12-16.14';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -191,11 +191,14 @@
     tvIdleTimer: null,
     tvPollTimer: null,
     tvSeenHashes: new Set(),
+    tvCountedHashes: new Set(),
     tvStageMap: new Map(),
     tvQueue: [],
     tvQueueTimer: null,
     tvSweepRaf: null,
+    tvSweepTimer: null,
     tvSweepDir: 1,
+    tvRoutesSinceSummit: 0,
     tvNextReadyAt: 0,
     tvLastFollowTs: 0,
     tvPktTimes: [],
@@ -334,32 +337,9 @@
     } catch (_) {}
   }
 
-  function savedView(page) {
-    try {
-      var raw = localStorage.getItem(page === 'live' ? 'live-map-view' : 'map-view');
-      var view = raw && JSON.parse(raw);
-      if (view && isFinite(view.lat) && isFinite(view.lng) && isFinite(view.zoom)) return view;
-    } catch (_) {}
-    return { lat: 46.72, lng: 14.35, zoom: 9.2 };
-  }
-
-  function persistView() {
-    if (!state.map || !state.page) return;
-    // Never spam synchronous localStorage disk writes during 60 FPS animations/orbit/TV!
-    if (state.isFlying || state.orbitActive || state.tvActive || (state.flight && state.flight.active)) return;
-    if (state._persistTimer) clearTimeout(state._persistTimer);
-    state._persistTimer = setTimeout(function () {
-      state._persistTimer = null;
-      if (!state.map || !state.page) return;
-      try {
-        var c = state.map.getCenter();
-        var z = state.map.getZoom();
-        localStorage.setItem(
-          state.page === 'live' ? 'live-map-view' : 'map-view',
-          JSON.stringify({ lat: Number(c.lat.toFixed(5)), lng: Number(c.lng.toFixed(5)), zoom: Number(z.toFixed(2)) })
-        );
-      } catch (_) {}
-    }, 500);
+  function defaultCarinthiaView() {
+    // Always start cleanly over Carinthia (Wörthersee / Gerlitzen / Dobratsch / Koralpe / Petzen)
+    return { lat: 46.70, lng: 14.18, zoom: isMobileViewport() ? 9.1 : 9.8 };
   }
 
   function pickerFor(host) {
@@ -1278,21 +1258,49 @@
     if (c) addPulse(c, typeColor(packetType(pkt)));
   }
 
+  function recordTvPacketRate(pkt) {
+    if (!state.tvActive || !pkt) return;
+    var h = String(pkt.hash || pkt.id || '');
+    if (h) {
+      if (state.tvCountedHashes.has(h)) return;
+      state.tvCountedHashes.add(h);
+      if (state.tvCountedHashes.size > 600) state.tvCountedHashes.clear();
+    }
+    state.tvPktTimes.push(Date.now());
+  }
+
   function addRoute(pkt) {
     if (!state.prefs.arcsEnabled || document.hidden) return false;
+    if (state.tvActive) recordTvPacketRate(pkt);
     var route = routeFor(pkt);
     var typeName = packetType(pkt);
     if (!route) {
       if (!state.tvActive) senderPulse(pkt);
       return false;
     }
-    // In Panorama TV mode: ONLY accept 3+ hop routes, wait until all repeaters report it, then play ONLY once camera is in position!
+    var now = performance.now();
+    // In Panorama TV mode:
+    //  - 3+ hop non-ANON_REQ routes are staged for 5s and choreographed at 100% brightness
+    //  - All other live routes still fly quietly in the background at 20% opacity so the mesh looks alive!
     if (state.tvActive) {
-      if (typeName === 'ANON_REQ' || route.hopsCount < 3 || route.coords.length < 3) return false;
-      stageTvRoute(pkt, route);
+      if (typeName !== 'ANON_REQ' && route.hopsCount >= 3 && route.coords.length >= 3) {
+        stageTvRoute(pkt, route);
+        return true;
+      }
+      if (state.routeSeen.has(route.key) && now - state.routeSeen.get(route.key) < 15000) return false;
+      state.routeSeen.set(route.key, now);
+      if (state.routeSeen.size > 400) state.routeSeen.forEach(function (t, k) { if (now - t > 15000) state.routeSeen.delete(k); });
+      route.rgb = hexRgb(route.hex);
+      route.born = now;
+      route.pulsed = route.coords.length; // no distracting pulse rings on ambient background arcs
+      route.opacityMul = 0.20;
+      route.holdMs = 1800;
+      buildArcGeometry(route);
+      state.routes.push(route);
+      if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
+      startAnimation();
       return true;
     }
-    var now = performance.now();
     if (state.routeSeen.has(route.key) && now - state.routeSeen.get(route.key) < 15000) return false;
     state.routeSeen.set(route.key, now);
     if (state.routeSeen.size > 400) state.routeSeen.forEach(function (t, k) { if (now - t > 15000) state.routeSeen.delete(k); });
@@ -1440,15 +1448,16 @@
         gl.uniformMatrix4fv(u.u_matrix, false, translated(matrix, r.origin));
         gl.uniform3f(u.u_color, r.rgb[0], r.rgb[1], r.rgb[2]);
         gl.uniform1f(u.u_head, t.head);
+        var opMul = r.opacityMul != null ? r.opacityMul : 1.0;
         gl.blendFunc(gl.ONE, gl.ONE);
         gl.uniform1f(u.u_width, 7.0 * ratio);
-        gl.uniform1f(u.u_opacity, 0.52 * t.opacity);
+        gl.uniform1f(u.u_opacity, 0.52 * t.opacity * opMul);
         gl.uniform1f(u.u_base, BASE_ALPHA * 0.8);
         gl.uniform1f(u.u_core, 0.0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, r.vertexCount);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.uniform1f(u.u_width, 1.7 * ratio);
-        gl.uniform1f(u.u_opacity, t.opacity);
+        gl.uniform1f(u.u_opacity, t.opacity * opMul);
         gl.uniform1f(u.u_base, BASE_ALPHA * 1.6);
         gl.uniform1f(u.u_core, 1.0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, r.vertexCount);
@@ -2587,39 +2596,7 @@
   }
 
   function makeRouteLayers() {
-    if (!state.map.getSource('cs3d-pulses')) {
-      state.map.addSource('cs3d-pulses', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-    }
-    if (!state.map.getLayer('cs3d-pulse-rings')) {
-      state.map.addLayer({
-        id: 'cs3d-pulse-rings',
-        type: 'circle',
-        source: 'cs3d-pulses',
-        paint: {
-          'circle-pitch-alignment': 'map',
-          'circle-radius': ['get', 'r'],
-          'circle-color': ['get', 'color'],
-          'circle-opacity': ['*', 0.18, ['get', 'o']],
-          'circle-stroke-color': ['get', 'color'],
-          'circle-stroke-width': 2,
-          'circle-stroke-opacity': ['get', 'o'],
-          'circle-blur': 0.15
-        }
-      });
-    }
-    if (!state.map.getLayer('cs3d-pulse-cores')) {
-      state.map.addLayer({
-        id: 'cs3d-pulse-cores',
-        type: 'circle',
-        source: 'cs3d-pulses',
-        paint: {
-          'circle-radius': 6,
-          'circle-color': '#ffffff',
-          'circle-opacity': ['get', 'core'],
-          'circle-blur': 0.8
-        }
-      });
-    }
+    // Hop pulse rings are now rendered purely in WebGL inside worldLayer (zero GeoJSON terrain-drape overhead!)
   }
 
   function makeLayers() {
@@ -3170,7 +3147,7 @@
   }
 
   function processTvQueue() {
-    if (!state.tvActive || !state.map || !state.tvQueue.length) return;
+    if (!state.tvActive || !state.map) return;
     if (state.isFlying) {
       if (!state.tvQueueTimer) state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, 600);
       return;
@@ -3181,10 +3158,20 @@
       if (!state.tvQueueTimer) state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, waitLeft + 100);
       return;
     }
+    // Every 3 featured packet routes, weave in 1 calm Carinthia Repeater Summit Panorama!
+    if (state.tvRoutesSinceSummit >= 3) {
+      state.tvRoutesSinceSummit = 0;
+      nextTvSummit();
+      return;
+    }
+    if (!state.tvQueue.length) return;
     // Always play the freshest complete multi-hop route
     var item = state.tvQueue.pop();
     state.tvQueue = [];
-    if (item) playTvChoreographedRoute(item.pkt, item.route);
+    if (item) {
+      state.tvRoutesSinceSummit++;
+      playTvChoreographedRoute(item.pkt, item.route);
+    }
   }
 
   function stopTvSweep() {
@@ -3265,16 +3252,32 @@
     if (state.tvTickerItems.length > 8) state.tvTickerItems.pop();
     updateTvTicker();
 
-    // Step 1: Glide camera into optimal full-route overview position FIRST
+    // Step 1: Use MapLibre's NATIVE cameraForBounds() so the ENTIRE path fits 100% on BOTH Mobile portrait & Desktop!
     if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
     var midLng = (minLng + maxLng) / 2;
     var midLat = (minLat + maxLat) / 2;
     var spanKm = haversine([minLng, minLat], [maxLng, maxLat]) / 1000;
-    var z, pitch;
-    if (spanKm < 35) { z = 11.4; pitch = 60; }
-    else if (spanKm < 90) { z = 10.0; pitch = 54; }
-    else if (spanKm < 180) { z = 8.9; pitch = 48; }
-    else { z = 7.9; pitch = 42; }
+    var pitch = spanKm < 35 ? 58 : (spanKm < 90 ? 50 : (spanKm < 180 ? 44 : 38));
+    var z = spanKm < 35 ? 11.2 : (spanKm < 90 ? 9.8 : (spanKm < 180 ? 8.6 : 7.6));
+    var mob = isMobileViewport();
+    if (typeof state.map.cameraForBounds === 'function') {
+      try {
+        var fitted = state.map.cameraForBounds([[minLng, minLat], [maxLng, maxLat]], {
+          padding: mob
+            ? { top: 88, bottom: 155, left: 32, right: 32 }
+            : { top: 96, bottom: 150, left: 96, right: 96 },
+          pitch: pitch,
+          bearing: state.map.getBearing(),
+          maxZoom: 11.6
+        });
+        if (fitted && fitted.center && isFinite(fitted.zoom)) {
+          midLng = fitted.center.lng != null ? fitted.center.lng : fitted.center[0];
+          midLat = fitted.center.lat != null ? fitted.center.lat : fitted.center[1];
+          // Slightly zoom out by 0.25 extra to guarantee 3D arc apex stays comfortably inside screen
+          z = Math.max(6.2, fitted.zoom - 0.25);
+        }
+      } catch (_) {}
+    }
 
     stopOrbit();
     stopTvSweep();
@@ -3292,6 +3295,7 @@
       route.rgb = hexRgb(route.hex);
       route.born = performance.now();
       route.pulsed = -1;
+      route.opacityMul = 1.0;
       route.holdMs = holdMs;
       buildArcGeometry(route);
       state.routes.push(route);
@@ -3310,7 +3314,7 @@
   async function pollTvPackets() {
     if (!state.tvActive || !state.active || document.hidden) return;
     try {
-      var res = await fetch('/api/packets?limit=25', { credentials: 'same-origin' });
+      var res = await fetch('/api/packets?limit=30', { credentials: 'same-origin' });
       if (!res.ok) return;
       var body = await res.json();
       var list = Array.isArray(body && body.packets) ? body.packets : [];
@@ -3320,12 +3324,12 @@
         var h = p && (p.hash || p.id);
         if (!h || state.tvSeenHashes.has(h)) continue;
         state.tvSeenHashes.add(h);
-        var hops = Array.isArray(p._parsedPath) ? p._parsedPath : [];
-        if (hops.length < 3 || packetType(p) === 'ANON_REQ') continue;
+        recordTvPacketRate(p);
         fresh.push(p);
       }
-      if (state.tvSeenHashes.size > 400) state.tvSeenHashes.clear();
-      fresh.slice(-2).forEach(function (p) {
+      if (state.tvSeenHashes.size > 500) state.tvSeenHashes.clear();
+      // Feed unseen packets (3+ hops get choreographed, others fly softly at 20% opacity)
+      fresh.slice(-6).forEach(function (p) {
         try { addRoute(p); } catch (_) {}
       });
     } catch (_) {}
@@ -3369,11 +3373,14 @@
       stopTvSweep();
       prewarmPointTiles(coord, state.prefs.basemap);
       var driftRate = 1.8;
+      state.tvNextReadyAt = Date.now() + 11500;
       glideTo(coord[0], coord[1], 12.2, 62, state.map.getBearing(), 3200, function (endTs) {
         if (!state.tvActive) return;
         startTvSweep(driftRate, endTs);
         setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 180);
         state.tvIdleTimer = setTimeout(nextTvSummit, 16000);
+        if (state.tvQueueTimer) clearTimeout(state.tvQueueTimer);
+        state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, 9000);
       }, driftRate, cachedNodeElev(key, coord));
     }
   }
@@ -3469,7 +3476,9 @@
     state.tvActive = true;
     state.tvLastFollowTs = 0;
     state.tvNextReadyAt = 0;
+    state.tvRoutesSinceSummit = 0;
     state.tvSeenHashes.clear();
+    state.tvCountedHashes.clear();
     state.prefs.arcsEnabled = true;
     document.body.classList.add('cs3d-tv');
     buildTvUi(state.stage);
@@ -3846,7 +3855,7 @@
 
       if (alreadyCached) setLoaderProgress(60, 'Lade 3D-Gelände aus Browser-Cache…');
 
-      var view = savedView(page);
+      var view = defaultCarinthiaView();
       var initialStyle = styleForBasemap(state.prefs.basemap);
       var maxPr = isMobileViewport() ? 1.25 : 1.5;
 
@@ -3854,8 +3863,8 @@
         container: overlay,
         style: initialStyle,
         center: [view.lng, view.lat],
-        zoom: Math.max(view.zoom, 10.2),
-        pitch: 66,
+        zoom: view.zoom,
+        pitch: 64,
         bearing: -18,
         maxPitch: 78,
         touchPitch: true,
@@ -3887,7 +3896,6 @@
       state.map.on('idle', function () {
         if (!state.isFlying && !state.orbitActive) scheduleElevRefresh(200);
       });
-      state.map.on('moveend', persistView);
       state.map.on('error', function (event) { console.warn('[corescope-3d] MapLibre error', event && event.error); });
       connectLiveFeed();
       state.refresh = setInterval(function () { refreshNodes(); refreshHealth(); }, REFRESH_MS);
@@ -3912,7 +3920,6 @@
   function deactivate(fromHashChange) {
     if (!state.active) return;
     var was3dRoute = state.page === '3d';
-    persistView();
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('keyup', onKeyUp);
     state.keys = {};
