@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.11';
+  var BRIDGE_VERSION = '2026-12-16.12';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -345,14 +345,21 @@
 
   function persistView() {
     if (!state.map || !state.page) return;
-    try {
-      var c = state.map.getCenter();
-      var z = state.map.getZoom();
-      localStorage.setItem(
-        state.page === 'live' ? 'live-map-view' : 'map-view',
-        JSON.stringify({ lat: Number(c.lat.toFixed(5)), lng: Number(c.lng.toFixed(5)), zoom: Number(z.toFixed(2)) })
-      );
-    } catch (_) {}
+    // Never spam synchronous localStorage disk writes during 60 FPS animations/orbit/TV!
+    if (state.isFlying || state.orbitActive || state.tvActive || (state.flight && state.flight.active)) return;
+    if (state._persistTimer) clearTimeout(state._persistTimer);
+    state._persistTimer = setTimeout(function () {
+      state._persistTimer = null;
+      if (!state.map || !state.page) return;
+      try {
+        var c = state.map.getCenter();
+        var z = state.map.getZoom();
+        localStorage.setItem(
+          state.page === 'live' ? 'live-map-view' : 'map-view',
+          JSON.stringify({ lat: Number(c.lat.toFixed(5)), lng: Number(c.lng.toFixed(5)), zoom: Number(z.toFixed(2)) })
+        );
+      } catch (_) {}
+    }, 500);
   }
 
   function pickerFor(host) {
@@ -2127,99 +2134,67 @@
     state.flyToken++;
     state.isFlying = false;
     if (state.glideRaf) { cancelAnimationFrame(state.glideRaf); state.glideRaf = null; }
+    if (state.glideTimer) { clearTimeout(state.glideTimer); state.glideTimer = null; }
+    if (state.map && typeof state.map.stop === 'function') {
+      try { state.map.stop(); } catch (_) {}
+    }
     if (restoreClamp && state.map && typeof state.map.setCenterClampedToGround === 'function') {
       try { state.map.setCenterClampedToGround(true); } catch (_) {}
     }
   }
 
-  // Smooth native MapLibre 60 FPS aerial arc glide with centerClampedToGround=false (zero terrain jumping!) & C1-smooth takeoff/touchdown
+  // Native GPU-paced MapLibre easeTo() glide: ZERO per-frame moveend/symbol-layout/tile thrashing + centerClampedToGround=false (zero terrain bumps!)
   function glideTo(targetLng, targetLat, targetZoom, targetPitch, targetBearing, durationMs, onDone, keepRotating, targetElevRaw) {
     if (!state.map) return;
     stopGlide(false);
     var myToken = state.flyToken;
     state.isFlying = true;
 
-    // Crucial in MapLibre GL JS: disable ground-clamping so jumpTo({ elevation }) is honored instead of snapping to valleys/ridges!
+    // Crucial in MapLibre GL JS: disable ground-clamping so elevation stays smooth instead of snapping to valleys/ridges!
     if (typeof state.map.setCenterClampedToGround === 'function') {
       try { state.map.setCenterClampedToGround(false); } catch (_) {}
     }
 
     var ex = currentEx();
-    var startC = state.map.getCenter();
-    var startLng = startC.lng, startLat = startC.lat;
-    var startZoom = state.map.getZoom();
-    var startPitch = state.map.getPitch();
     var startBearing = state.map.getBearing();
-    var dBearing = ((targetBearing - startBearing + 540) % 360) - 180;
-
-    var startElev = (typeof state.map.getCenterElevation === 'function')
-      ? state.map.getCenterElevation()
-      : (groundElevation([startLng, startLat]) * ex);
-    if (!isFinite(startElev)) startElev = 0;
+    var dur = Math.max(400, durationMs || 2600);
+    var rotRate = (typeof keepRotating === 'number')
+      ? keepRotating
+      : (keepRotating ? ORBIT_DEG_PER_SEC : 0);
+    var endBearing = rotRate
+      ? (startBearing + rotRate * (dur / 1000))
+      : targetBearing;
 
     var endElev = (isFinite(targetElevRaw) && targetElevRaw > 0)
       ? (targetElevRaw * ex)
       : (groundElevation([targetLng, targetLat]) * ex);
-    if (!isFinite(endElev)) endElev = startElev;
 
-    var distKm = haversine([startLng, startLat], [targetLng, targetLat]) / 1000;
-    var zoomDip = Math.min(2.1, Math.max(0.85, distKm / 20));
-    var pitchDip = Math.min(16, Math.max(6, distKm * 0.35));
-    var elevArcM = Math.min(1300, Math.max(260, distKm * 20)) * ex;
-    var startTs = 0;
-
-    function step(ts) {
-      state.glideRaf = null;
-      if (myToken !== state.flyToken || !state.active || !state.map) return;
-      if (!startTs) startTs = ts;
-      var elapsedMs = ts - startTs;
-      var rawT = Math.min(1, elapsedMs / Math.max(250, durationMs));
-      // Smooth quintic ease-in-out (zero velocity & zero acceleration at both start and arrival!)
-      var e = rawT < 0.5
-        ? 16 * rawT * rawT * rawT * rawT * rawT
-        : 1 - Math.pow(-2 * rawT + 2, 5) / 2;
-      // sin^2(pi * t) has ZERO derivative at both t=0 AND t=1 (prevents abrupt zoom/pitch/alt slam on arrival!)
-      var s = Math.sin(Math.PI * rawT);
-      var arc = s * s;
-
-      // Gently converge endElev toward freshly loaded high-res DEM tiles as we approach target
-      if (rawT > 0.35 && rawT < 0.96) {
-        var freshRaw = rawGroundElevation([targetLng, targetLat]);
-        if (freshRaw != null && freshRaw > 0) {
-          endElev += (freshRaw * ex - endElev) * 0.08;
-        }
-      }
-
-      var curLng = startLng + (targetLng - startLng) * e;
-      var curLat = startLat + (targetLat - startLat) * e;
-      var curZoom = startZoom + (targetZoom - startZoom) * e - zoomDip * arc;
-      var curPitch = startPitch + (targetPitch - startPitch) * e - pitchDip * arc;
-      var curElev = startElev + (endElev - startElev) * e + elevArcM * arc;
-      var rotRate = (typeof keepRotating === 'number')
-        ? keepRotating
-        : (keepRotating ? ORBIT_DEG_PER_SEC : 0);
-      var curBearing = rotRate
-        ? (startBearing + rotRate * (elapsedMs / 1000))
-        : (startBearing + dBearing * e);
-
-      state.map.jumpTo({
-        center: [curLng, curLat],
-        zoom: curZoom,
-        pitch: curPitch,
-        bearing: curBearing,
-        elevation: curElev,
-        freezeElevation: true
-      });
-
-      if (rawT < 1) {
-        state.glideRaf = requestAnimationFrame(step);
-      } else {
-        state.isFlying = false;
-        if (typeof onDone === 'function') onDone(ts);
-      }
+    var finished = false;
+    function finish() {
+      if (finished || myToken !== state.flyToken) return;
+      finished = true;
+      if (state.glideTimer) { clearTimeout(state.glideTimer); state.glideTimer = null; }
+      state.isFlying = false;
+      if (typeof onDone === 'function') onDone(performance.now());
     }
 
-    state.glideRaf = requestAnimationFrame(step);
+    var opts = {
+      center: [targetLng, targetLat],
+      zoom: targetZoom,
+      pitch: targetPitch,
+      bearing: endBearing,
+      duration: dur,
+      essential: true,
+      freezeElevation: true,
+      easing: function (t) {
+        return t < 0.5 ? 16 * t * t * t * t * t : 1 - Math.pow(-2 * t + 2, 5) / 2;
+      }
+    };
+    if (isFinite(endElev) && endElev > 0) opts.elevation = endElev;
+
+    state.map.once('moveend', finish);
+    state.glideTimer = setTimeout(finish, dur + 250);
+    state.map.easeTo(opts);
   }
 
   function flyToNode(node, fromTour, onArrived) {
