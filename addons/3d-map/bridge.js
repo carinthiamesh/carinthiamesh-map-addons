@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.20';
+  var BRIDGE_VERSION = '2026-12-16.21';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -1789,19 +1789,20 @@
     updateOrbitButton();
   }
 
-  // Native GPU-paced continuous orbit via linear easeTo() -> ZERO 60Hz setBearing()/moveend/symbol-layout thrashing!
+  // Native GPU-paced continuous orbit via linear easeTo() in 120-deg steps (<180 deg so MapLibre never normalizes 360->0!)
   function kickOrbitEase() {
     if (!state.orbitActive || !state.map || state.isFlying || document.hidden) return;
-    var dur = Math.round((360 / ORBIT_DEG_PER_SEC) * 1000);
+    var stepDeg = 120;
+    var dur = Math.round((stepDeg / ORBIT_DEG_PER_SEC) * 1000);
     state.map.easeTo({
-      bearing: state.map.getBearing() + 360,
+      bearing: state.map.getBearing() + stepDeg,
       duration: dur,
       essential: true,
       freezeElevation: true,
       easing: function (t) { return t; }
     });
     if (state.orbitTimer) clearTimeout(state.orbitTimer);
-    state.orbitTimer = setTimeout(kickOrbitEase, dur - 80);
+    state.orbitTimer = setTimeout(kickOrbitEase, dur - 60);
   }
 
   function startOrbit(startTs) {
@@ -3294,11 +3295,11 @@
     if (state.tvSweepTimer) { clearTimeout(state.tvSweepTimer); state.tvSweepTimer = null; }
   }
 
-  // Native GPU-paced continuous 1.8 deg/sec TV drift via linear easeTo() -> ZERO 60Hz setBearing()/moveend lag!
+  // Native GPU-paced continuous 1.8 deg/sec TV drift via linear easeTo() in 120-deg steps (<180 deg!)
   function startTvSweep(degPerSec) {
     stopTvSweep();
     if (!state.tvActive || !state.map || state.isFlying || !degPerSec) return;
-    var spanDeg = degPerSec > 0 ? 180 : -180;
+    var spanDeg = degPerSec > 0 ? 120 : -120;
     var dur = Math.round((Math.abs(spanDeg) / Math.abs(degPerSec)) * 1000);
     state.map.easeTo({
       bearing: state.map.getBearing() + spanDeg,
@@ -3309,7 +3310,7 @@
     });
     state.tvSweepTimer = setTimeout(function () {
       if (state.tvActive && !state.isFlying) startTvSweep(degPerSec);
-    }, dur - 100);
+    }, dur - 80);
   }
 
   function playTvChoreographedRoute(pkt, route) {
