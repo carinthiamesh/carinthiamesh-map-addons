@@ -111,7 +111,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.29';
+  var BRIDGE_VERSION = '2026-12-16.30';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -2501,8 +2501,6 @@
     }
 
     var ex = currentEx();
-    var curCenter = state.map.getCenter();
-    var startZoom = state.map.getZoom();
     var startBearing = state.map.getBearing();
     var dur = Math.max(400, durationMs || 2600);
     var rotRate = (typeof keepRotating === 'number')
@@ -2516,16 +2514,12 @@
       ? (targetElevRaw * ex)
       : (groundElevation([targetLng, targetLat]) * ex);
 
-    var jumpKm = haversine([curCenter.lng, curCenter.lat], [targetLng, targetLat]) / 1000;
-    // High-arc parabolic flight when jumping > 12 km between zoomed-in targets so we fly over low-zoom tiles instead of skimming through unloaded z12 tiles!
-    var useHighArc = (jumpKm > 12 && Math.min(startZoom, targetZoom) > 9.4 && dur >= 1600);
-
     var finished = false;
     var startedAt = performance.now();
     function finish(fromTimer) {
       if (finished || myToken !== state.flyToken) return;
       // Guard against any stale moveend fired while previous easeTo was being replaced!
-      if (!fromTimer && (performance.now() - startedAt) < Math.min(250, dur * 0.35)) return;
+      if (!fromTimer && (performance.now() - startedAt) < Math.min(250, dur * 0.4)) return;
       finished = true;
       if (state.glideTimer) { clearTimeout(state.glideTimer); state.glideTimer = null; }
       if (state.map && state._glideMoveEnd) {
@@ -2534,58 +2528,6 @@
       }
       state.isFlying = false;
       if (typeof onDone === 'function') onDone(performance.now());
-    }
-
-    if (state.map && state._glideMoveEnd) {
-      try { state.map.off('moveend', state._glideMoveEnd); } catch (_) {}
-      state._glideMoveEnd = null;
-    }
-
-    if (useHighArc) {
-      var leg1Dur = Math.round(dur * 0.48);
-      var leg2Dur = Math.max(400, dur - leg1Dur);
-      var apexDrop = Math.min(3.6, 1.3 + Math.log(Math.max(1.2, jumpKm / 10)) * 0.85);
-      var apexZoom = Math.max(6.8, Math.min(startZoom, targetZoom) - apexDrop);
-      var apexPitch = Math.min(targetPitch, 44);
-      var midLng = (curCenter.lng + targetLng) * 0.5;
-      var midLat = (curCenter.lat + targetLat) * 0.5;
-      var midBearing = rotRate
-        ? (startBearing + rotRate * (leg1Dur / 1000))
-        : (startBearing + (targetBearing - startBearing) * 0.5);
-
-      // Leg 1: Smooth easeInSine climb to overview apex (no pause at apex!)
-      state.map.easeTo({
-        center: [midLng, midLat],
-        zoom: apexZoom,
-        pitch: apexPitch,
-        bearing: midBearing,
-        duration: leg1Dur,
-        essential: true,
-        freezeElevation: true,
-        easing: function (t) { return 1 - Math.cos((t * Math.PI) / 2); }
-      });
-
-      state.glideTimer = setTimeout(function () {
-        if (finished || myToken !== state.flyToken || !state.map) return;
-        // Leg 2: Seamless easeOutSine descent straight onto target repeater
-        var leg2Opts = {
-          center: [targetLng, targetLat],
-          zoom: targetZoom,
-          pitch: targetPitch,
-          bearing: endBearing,
-          duration: leg2Dur,
-          essential: true,
-          freezeElevation: true,
-          easing: function (t) { return Math.sin((t * Math.PI) / 2); }
-        };
-        if (isFinite(endElev) && endElev > 0) leg2Opts.elevation = endElev;
-        startedAt = performance.now();
-        state.map.easeTo(leg2Opts);
-        state._glideMoveEnd = function () { finish(false); };
-        state.map.on('moveend', state._glideMoveEnd);
-        state.glideTimer = setTimeout(function () { finish(true); }, leg2Dur + 240);
-      }, Math.max(200, leg1Dur - 35));
-      return;
     }
 
     var opts = {
@@ -2604,6 +2546,9 @@
     if (isFinite(endElev) && endElev > 0) opts.elevation = endElev;
 
     // CRITICAL: start easeTo() FIRST so replacing a running sweep doesn't fire our moveend listener prematurely!
+    if (state.map && state._glideMoveEnd) {
+      try { state.map.off('moveend', state._glideMoveEnd); } catch (_) {}
+    }
     state.map.easeTo(opts);
     state._glideMoveEnd = function () { finish(false); };
     state.map.on('moveend', state._glideMoveEnd);
@@ -3848,9 +3793,30 @@
     } catch (_) {}
   }
 
-  function nextTvSummit() {
+  function nextTvSummit(skipOverview) {
     if (!state.tvActive || !state.map) return;
     if (state.tvIdleTimer) { clearTimeout(state.tvIdleTimer); state.tvIdleTimer = null; }
+    // When zoomed in on a repeater, smoothly pull out to a calm Austria overview idle shot first (1.8s), then dive to next repeater (or live packet)
+    if (!skipOverview && state.map.getZoom() > 9.4) {
+      stopOrbit();
+      stopTvSweep();
+      state.focusedKey = null;
+      clearTvCallouts();
+      markWorldDirty();
+      setTvLowerThird('PANORAMA', '#8b5cf6', '🏔 Österreich · Alpen-Übersicht', state.nodes.size + ' Mesh-Nodes aktiv · Warte auf Live-Pakete…', '');
+      var ovDrift = 1.8;
+      state.tvNextReadyAt = Date.now() + 4200;
+      glideTo(14.15, 47.05, 7.5, 44, state.map.getBearing(), 2400, function (endTs) {
+        if (!state.tvActive) return;
+        startTvSweep(ovDrift, endTs);
+        state.tvIdleTimer = setTimeout(function () {
+          if (!state.tvActive || state.isFlying) return;
+          if (state.tvQueue.length) processTvQueue();
+          else nextTvSummit(true);
+        }, 1800);
+      }, ovDrift, 900);
+      return;
+    }
     // Pick ANY repeater across the entire map (Carinthia, Styria, Slovenia, Vienna, Slovakia, Italy, ...)
     var allRpts = [];
     state.nodes.forEach(function (n) {
