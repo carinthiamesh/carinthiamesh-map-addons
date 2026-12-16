@@ -111,7 +111,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.25';
+  var BRIDGE_VERSION = '2026-12-16.26';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -859,14 +859,10 @@
     '  vec2 d = gl_PointCoord - vec2(0.5);',
     '  float dist = length(d) * 2.0;',
     '  if (dist > 1.0) discard;',
-    '  float halo = exp(-dist * dist * 4.2) * 0.85;',
-    '  float body = smoothstep(0.54, 0.34, dist);',
-    '  float core = smoothstep(0.30, 0.08, dist);',
-    '  float shadow = smoothstep(0.68, 0.48, dist) * (1.0 - body) * 0.72;',
-    '  vec3 col = mix(v_rgb, vec3(0.04, 0.04, 0.10), shadow);',
-    '  col = mix(col, v_rgb * 1.15, body);',
-    '  col = mix(col, vec3(1.0), core * 0.9);',
-    '  float alpha = clamp(halo + body * 0.95 + shadow * 0.7, 0.0, 1.0);',
+    '  float halo = exp(-dist * dist * 5.0) * 0.85;',
+    '  float core = smoothstep(0.36, 0.08, dist);',
+    '  vec3 col = mix(v_rgb, vec3(1.0), core * 0.85);',
+    '  float alpha = clamp(halo + core, 0.0, 1.0);',
     '  gl_FragColor = vec4(col * alpha, alpha);',
     '}'
   ].join('\n');
@@ -1251,21 +1247,25 @@
           var fElev = (cachedNodeElev(state.focusedKey, focusCoord) + 32) * ex;
           var fm = MC.fromLngLat(focusCoord, fElev);
           var fx = fm.x - pOrigin[0], fy = fm.y - pOrigin[1], fz = fm.z - pOrigin[2];
-          // High-contrast dark backing ring + crisp luminous inner target ring (razor-sharp on bright satellite!)
-          var fBaseR = 190 * pScaleFactor * pmScale;
-          var fThick = 46 * pScaleFactor * pmScale;
-          pushRing(fx, fy, fz, Math.max(0, fBaseR - fThick * 1.45), fBaseR + fThick * 1.45, [0.03, 0.04, 0.10, 0.62]);
-          pushRing(fx, fy, fz, Math.max(0, fBaseR - fThick * 0.7), fBaseR + fThick * 0.7, [0.95, 0.98, 1.0, 0.95]);
+          // Clean luminous inner target ring + gentle expanding halo (no dark backing ring)
+          var fBaseR = 175 * pScaleFactor * pmScale;
+          var fThick = 34 * pScaleFactor * pmScale;
+          pushRing(fx, fy, fz, Math.max(0, fBaseR - fThick * 0.65), fBaseR + fThick * 0.65, [
+            Math.min(1, fRgb[0] * 0.45 + 0.55),
+            Math.min(1, fRgb[1] * 0.45 + 0.55),
+            Math.min(1, fRgb[2] * 0.45 + 0.55),
+            0.88
+          ]);
           if (currentQuality() !== 'ultra') {
             var cyc = (nowP % 2200) / 2200;
             var easeC = 1 - Math.pow(1 - cyc, 3);
-            var prOut = (220 + 720 * easeC) * pScaleFactor * pmScale;
-            var prIn = Math.max(0, prOut - 65 * pScaleFactor * pmScale);
+            var prOut = (200 + 680 * easeC) * pScaleFactor * pmScale;
+            var prIn = Math.max(0, prOut - 55 * pScaleFactor * pmScale);
             var pCol = [
-              Math.min(1, fRgb[0] * 0.65 + 0.35),
-              Math.min(1, fRgb[1] * 0.65 + 0.45),
-              Math.min(1, fRgb[2] * 0.65 + 0.55),
-              (1 - cyc) * 0.85
+              Math.min(1, fRgb[0] * 0.6 + 0.4),
+              Math.min(1, fRgb[1] * 0.6 + 0.45),
+              Math.min(1, fRgb[2] * 0.6 + 0.5),
+              (1 - cyc) * 0.78
             ];
             pushRing(fx, fy, fz, prIn, prOut, pCol);
           }
@@ -2539,7 +2539,8 @@
       essential: true,
       freezeElevation: true,
       easing: function (t) {
-        return t < 0.5 ? 16 * t * t * t * t * t : 1 - Math.pow(-2 * t + 2, 5) / 2;
+        // Smooth cosine ease-in-out -> keeps continuous rotation fluid without quintic braking/jerking!
+        return 0.5 - 0.5 * Math.cos(Math.PI * t);
       }
     };
     if (isFinite(endElev) && endElev > 0) opts.elevation = endElev;
@@ -2592,7 +2593,7 @@
       }, 120);
       setTimeout(function () { if (state.active && !state.isFlying) refreshElevCache(true); }, 450);
       if (typeof onArrived === 'function') onArrived();
-    }, true, targetElevRaw);
+    }, ORBIT_DEG_PER_SEC, targetElevRaw);
   }
 
   // ---- Interactive MeshCore Explainer Demo (0-Hop / 1-Hop / Multi-Hop / Flood vs Direct)
@@ -3397,22 +3398,61 @@
     if (meta) meta.textContent = state.nodes.size + ' Nodes · ' + state.tvPktTimes.length + ' pkts/min';
   }
 
+  function trackTvFeedPacket(pkt) {
+    if (!pkt) return;
+    var t = packetType(pkt);
+    var pl = packetPayload(pkt);
+    if (t === 'GRP_TXT') {
+      var dec = pl.decrypted || {};
+      var txt = String(dec.message || dec.text || pl.text || pl.message || pl.body || (pkt.decoded && pkt.decoded.text) || '').trim();
+      var from = String(dec.sender || pl.sender || '').trim();
+      if (txt) {
+        var combined = (from ? (from + ': ' + txt) : txt).replace(/\s+/g, ' ');
+        if (combined.length > 96) combined = combined.slice(0, 93) + '…';
+        state.tvLastPublicMsg = combined;
+      }
+    } else if (t === 'ADVERT') {
+      var advName = String(pl.name || pl.adv_name || pkt.sender_name || pkt.node_name || '').trim();
+      if (!advName && pl.pubkey) {
+        var nd = state.nodes.get(String(pl.pubkey).toUpperCase());
+        if (nd && nd.name) advName = nd.name;
+      }
+      if (advName) state.tvLastAdvert = advName;
+    }
+  }
+
   function updateTvTicker() {
     if (!state.tvEl || !state.tvActive) return;
     var track = state.tvEl.querySelector('[data-cs3d-tv-ticker]');
     if (!track) return;
     var onlineRpts = 0, totalRpts = 0;
+    var latestH = null, latestHTs = 0;
     state.health.forEach(function (h) {
       totalRpts++;
       if (h.status === 'online' || h.online === 1) onlineRpts++;
+      var tsVal = Number(h.ts || h.updated_at || h.last_seen || 0);
+      if (typeof h.ts === 'string') tsVal = Date.parse(h.ts) || tsVal;
+      if (typeof h.updated_at === 'string') tsVal = Date.parse(h.updated_at) || tsVal;
+      if (tsVal > latestHTs) { latestHTs = tsVal; latestH = h; }
     });
     var items = [];
-    if (totalRpts > 0) items.push('🟢 Health: ' + onlineRpts + '/' + totalRpts + ' Repeater online');
-    items.push('📡 ' + state.nodes.size + ' Mesh-Nodes aktiv in der 3D-Ansicht');
-    state.tvTickerItems.slice(0, 5).forEach(function (it) { items.push(it); });
-    if (state.tvTickerItems.length === 0) {
-      items.push('🏔 CarinthiaMesh Alpen-Panorama · Warte auf Live-Pakete…');
+    if (state.tvLastPublicMsg) {
+      items.push('💬 Public: ' + state.tvLastPublicMsg);
     }
+    if (state.tvLastAdvert) {
+      items.push('📡 Letzter Advert: ' + state.tvLastAdvert);
+    }
+    if (latestH) {
+      var hParts = [];
+      if (latestH.batt_mv) hParts.push((latestH.batt_mv / 1000).toFixed(2) + 'V' + (latestH.batt_pct != null ? (' ' + Math.round(latestH.batt_pct) + '%') : ''));
+      if (latestH.temp_c != null) hParts.push(Number(latestH.temp_c).toFixed(1) + '°C');
+      var hName = latestH.name || (latestH.pubkey ? latestH.pubkey.slice(0, 8) : 'Repeater');
+      items.push('💚 Letzter Health-Check: ' + hName + (hParts.length ? (' (' + hParts.join(' · ') + ')') : ' · online'));
+    }
+    if (totalRpts > 0) {
+      items.push('🟢 Health: ' + onlineRpts + '/' + totalRpts + ' Repeater online');
+    }
+    items.push('🏔 ' + state.nodes.size + ' Mesh-Nodes aktiv · CarinthiaMesh Panorama');
     track.textContent = items.join('   •   ');
   }
 
@@ -3715,12 +3755,14 @@
       var fresh = [];
       for (var i = list.length - 1; i >= 0; i--) {
         var p = list[i];
+        trackTvFeedPacket(p);
         var h = p && (p.hash || p.id);
         if (!h || state.tvSeenHashes.has(h)) continue;
         state.tvSeenHashes.add(h);
         recordTvPacketRate(p);
         fresh.push(p);
       }
+      updateTvTicker();
       if (state.tvSeenHashes.size > 500) state.tvSeenHashes.clear();
       // Feed unseen packets (3+ hops get choreographed, others fly softly at 20% opacity)
       fresh.slice(-6).forEach(function (p) {
