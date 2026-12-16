@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.14';
+  var BRIDGE_VERSION = '2026-12-16.15';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -2194,11 +2194,11 @@
     state.isFlying = false;
     if (state.glideRaf) { cancelAnimationFrame(state.glideRaf); state.glideRaf = null; }
     if (state.glideTimer) { clearTimeout(state.glideTimer); state.glideTimer = null; }
-    if (state.map && typeof state.map.stop === 'function') {
-      try { state.map.stop(); } catch (_) {}
-    }
-    if (restoreClamp && state.map && typeof state.map.setCenterClampedToGround === 'function') {
-      try { state.map.setCenterClampedToGround(true); } catch (_) {}
+    if (restoreClamp && state.map) {
+      if (typeof state.map.stop === 'function') { try { state.map.stop(); } catch (_) {} }
+      if (typeof state.map.setCenterClampedToGround === 'function') {
+        try { state.map.setCenterClampedToGround(true); } catch (_) {}
+      }
     }
   }
 
@@ -3136,6 +3136,11 @@
       return;
     }
     var entry = { pkt: pkt, route: route, timer: null };
+    // Pre-warm destination DEM & basemap tiles during the 5s staging window so the glide is 100% cache-warm!
+    if (route.coords && route.coords.length) {
+      var midPt = route.coords[Math.floor(route.coords.length / 2)];
+      prewarmPointTiles(midPt, state.prefs.basemap);
+    }
     entry.timer = setTimeout(function () {
       state.tvStageMap.delete(hashKey);
       if (!state.tvActive) return;
@@ -3281,15 +3286,20 @@
 
     stopOrbit();
     stopTvSweep();
-    // Reserve cooldown: short 2.4s hold after last hop + 1.4s fade + 3.5s calm pause (no lingering 15s!)
+    // Scale glide duration smoothly with distance & zoom delta (same calm pace as Tour!)
+    var curC = state.map.getCenter();
+    var curZ = state.map.getZoom();
+    var jumpKm = haversine([curC.lng, curC.lat], [midLng, midLat]) / 1000;
+    var glideDur = Math.max(3200, Math.min(5200, Math.round(2600 + jumpKm * 18 + Math.abs(z - curZ) * 420)));
     var estTravelMs = HOP_MS * Math.max(2, route.coords.length - 1);
     var holdMs = 2400;
     var pauseAfterFadeMs = 3500;
     var driftRate = 1.8;
-    state.tvNextReadyAt = Date.now() + 3000 + estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
+    state.tvNextReadyAt = Date.now() + glideDur + estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
+    var targetElev = groundElevation([midLng, midLat]) || 550;
 
-    // Exact same seamless continuous-rotation glideTo() transition technique as Tour!
-    glideTo(midLng, midLat, z, pitch, state.map.getBearing(), 3000, function (endTs) {
+    // Seamless continuous-rotation easeTo() handoff (no map.stop() glitch!)
+    glideTo(midLng, midLat, z, pitch, state.map.getBearing(), glideDur, function (endTs) {
       if (!state.tvActive || !state.active) return;
       // Step 2: Camera is in position -> launch the complete 3D hop-by-hop arc + seamless continuous 1.8 deg/s drift!
       route.rgb = hexRgb(route.hex);
@@ -3302,13 +3312,13 @@
       if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
       startAnimation();
       startTvSweep(driftRate, endTs);
-      setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 180);
+      setTimeout(function () { if (state.active && !state.isFlying) markWorldDirty(); }, 250);
       var totalShowMs = estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
       state.tvNextReadyAt = Date.now() + totalShowMs;
       state.tvIdleTimer = setTimeout(nextTvSummit, totalShowMs + 14000);
       if (state.tvQueueTimer) clearTimeout(state.tvQueueTimer);
       state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, totalShowMs + 100);
-    }, driftRate);
+    }, driftRate, targetElev);
   }
 
   async function pollTvPackets() {
@@ -3540,13 +3550,12 @@
         '<div class="cs3d-los-box" data-cs3d-reach-box></div>' +
         '<div class="cs3d-los-box" data-cs3d-los-box></div>' +
         '<div class="cs3d-actions">' +
-          '<button type="button" class="cs3d-btn cs3d-btn-accent" data-cs3d-fly>Papierflieger</button>' +
+          '<button type="button" class="cs3d-btn cs3d-btn-accent" data-cs3d-tv>📺 Panorama TV</button>' +
           '<button type="button" class="cs3d-btn" data-cs3d-tour>Tour</button>' +
           '<button type="button" class="cs3d-btn" data-cs3d-orbit>Orbit</button>' +
         '</div>' +
         '<div class="cs3d-actions">' +
-          '<button type="button" class="cs3d-btn" data-cs3d-tv>📺 Panorama TV</button>' +
-          '<button type="button" class="cs3d-btn" data-cs3d-demo>Mesh Demo</button>' +
+          '<button type="button" class="cs3d-btn" data-cs3d-demo>📡 Mesh Demo</button>' +
         '</div>' +
         '<div class="cs3d-row">' +
           '<div class="cs3d-label"><span>Karte</span></div>' +
@@ -3669,10 +3678,6 @@
         }
       });
     }
-    dock.querySelector('[data-cs3d-fly]').addEventListener('click', function () {
-      if (state.flight && state.flight.active) stopFlight();
-      else startFlight();
-    });
     dock.querySelector('[data-cs3d-tour]').addEventListener('click', function () {
       if (state.tourActive) stopTour();
       else startTour();
