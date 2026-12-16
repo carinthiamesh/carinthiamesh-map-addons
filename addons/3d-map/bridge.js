@@ -111,7 +111,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.23';
+  var BRIDGE_VERSION = '2026-12-16.24';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -1390,10 +1390,14 @@
 
     if (coords.length < 2) return null;
     var typeName = packetType(pkt);
+    var isMultiByte = Array.isArray(hops) && hops.length > 0 && hops.every(function (h) {
+      return String(h || '').trim().length >= 4;
+    });
     return {
       coords: coords,
       names: names,
       hopsCount: Array.isArray(hops) ? hops.length : Math.max(0, coords.length - 1),
+      isMultiByte: isMultiByte,
       hex: typeColor(typeName),
       key: (pkt.hash || pkt.id || '') + '|' + (Array.isArray(hops) ? hops.join(',') : '')
     };
@@ -1437,7 +1441,7 @@
     //  - 3+ hop non-ANON_REQ routes are staged for 5s and choreographed at 100% brightness
     //  - All other live routes still fly quietly in the background at 20% opacity so the mesh looks alive!
     if (state.tvActive) {
-      if (typeName !== 'ANON_REQ' && route.hopsCount >= 3 && route.coords.length >= 3) {
+      if (typeName !== 'ANON_REQ' && route.isMultiByte && route.hopsCount >= 3 && route.coords.length >= 3) {
         stageTvRoute(pkt, route);
         return true;
       }
