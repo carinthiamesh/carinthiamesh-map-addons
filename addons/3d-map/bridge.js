@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.7';
+  var BRIDGE_VERSION = '2026-12-16.8';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -194,6 +194,7 @@
     tvStageMap: new Map(),
     tvQueue: [],
     tvQueueTimer: null,
+    tvNextReadyAt: 0,
     tvLastFollowTs: 0,
     tvPktTimes: [],
     tvTickerItems: [],
@@ -3077,7 +3078,7 @@
       state.tvQueue.push({ pkt: entry.pkt, route: entry.route });
       if (state.tvQueue.length > 4) state.tvQueue.shift();
       processTvQueue();
-    }, 2600);
+    }, 5000);
     state.tvStageMap.set(hashKey, entry);
   }
 
@@ -3088,9 +3089,9 @@
       return;
     }
     var nowMs = Date.now();
-    var waitLeft = 9500 - (nowMs - state.tvLastFollowTs);
+    var waitLeft = state.tvNextReadyAt - nowMs;
     if (waitLeft > 0) {
-      if (!state.tvQueueTimer) state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, waitLeft + 80);
+      if (!state.tvQueueTimer) state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, waitLeft + 100);
       return;
     }
     // Always play the freshest complete multi-hop route
@@ -3166,21 +3167,29 @@
     else { z = 7.9; pitch = 42; }
 
     stopOrbit();
-    glideTo(midLng, midLat, z, pitch, state.map.getBearing(), 2800, function (endTs) {
+    // Reserve cooldown immediately while gliding + playing + fading + 4.5s calm pause
+    var estTravelMs = HOP_MS * Math.max(2, route.coords.length - 1);
+    var holdMs = 7000;
+    var pauseAfterFadeMs = 4500;
+    state.tvNextReadyAt = Date.now() + 2800 + estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
+
+    glideTo(midLng, midLat, z, pitch, state.map.getBearing(), 2800, function () {
       if (!state.tvActive || !state.active) return;
-      // Step 2: Camera is now in position -> launch the complete 3D hop-by-hop arc right before our eyes!
+      // Step 2: Camera is steady in position (no dizzying rotation!) -> launch the complete 3D hop-by-hop arc!
       route.rgb = hexRgb(route.hex);
       route.born = performance.now();
       route.pulsed = -1;
-      route.holdMs = 7500;
+      route.holdMs = holdMs;
       buildArcGeometry(route);
       state.routes.push(route);
       if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
       startAnimation();
-      startOrbit(endTs);
-      state.tvIdleTimer = setTimeout(nextTvSummit, 24000);
-      setTimeout(processTvQueue, 9600);
-    }, true);
+      var totalShowMs = estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
+      state.tvNextReadyAt = Date.now() + totalShowMs;
+      state.tvIdleTimer = setTimeout(nextTvSummit, totalShowMs + 16000);
+      if (state.tvQueueTimer) clearTimeout(state.tvQueueTimer);
+      state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, totalShowMs + 100);
+    }, false);
   }
 
   async function pollTvPackets() {
@@ -3240,10 +3249,14 @@
     if (h && h.temp_c != null) sub.push(Number(h.temp_c).toFixed(1) + ' °C');
     setTvLowerThird('PANORAMA', '#8b5cf6', '🏔 ' + (node.name || key.slice(0, 10)), sub.join(' · ') || 'CarinthiaMesh Gipfel-Repeater', '');
     updateTvTicker();
-    flyToNode(node, true, function () {
-      if (!state.tvActive) return;
-      state.tvIdleTimer = setTimeout(nextTvSummit, 13500);
-    });
+    if (coord) {
+      stopOrbit();
+      prewarmPointTiles(coord, state.prefs.basemap);
+      glideTo(coord[0], coord[1], 12.2, 62, state.map.getBearing(), 3200, function () {
+        if (!state.tvActive) return;
+        state.tvIdleTimer = setTimeout(nextTvSummit, 16000);
+      }, false, cachedNodeElev(key, coord));
+    }
   }
 
   function buildTvUi(parent) {
@@ -3336,6 +3349,7 @@
     if (state.popup) { state.popup.remove(); state.popup = null; }
     state.tvActive = true;
     state.tvLastFollowTs = 0;
+    state.tvNextReadyAt = 0;
     state.tvSeenHashes.clear();
     state.prefs.arcsEnabled = true;
     document.body.classList.add('cs3d-tv');
