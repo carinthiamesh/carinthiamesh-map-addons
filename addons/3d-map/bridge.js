@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-15.1';
+  var BRIDGE_VERSION = '2026-12-16.1';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -500,6 +500,30 @@
     return urls;
   }
 
+  function prewarmPointTiles(coord, basemap) {
+    if (!coord || coord.length < 2) return;
+    var z = 12;
+    var cx = lon2tile(coord[0], z);
+    var cy = lat2tile(coord[1], z);
+    for (var dx = -1; dx <= 1; dx++) {
+      for (var dy = -1; dy <= 1; dy++) {
+        var x = cx + dx, y = cy + dy;
+        fetch('/addons/3d/terrain/' + z + '/' + x + '/' + y + '.png', {
+          mode: 'same-origin', cache: 'force-cache'
+        }).catch(function () {});
+        if (basemap === 'satellite') {
+          fetch('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + z + '/' + y + '/' + x, {
+            mode: 'no-cors', cache: 'force-cache'
+          }).catch(function () {});
+        } else if (basemap === 'topo') {
+          fetch('https://a.tile.opentopomap.org/' + z + '/' + x + '/' + y + '.png', {
+            mode: 'no-cors', cache: 'force-cache'
+          }).catch(function () {});
+        }
+      }
+    }
+  }
+
   function preloadCarinthiaTiles(basemap, onProgress, shouldAbort) {
     var list = buildCarinthiaTileUrls(basemap);
     var total = list.length;
@@ -872,7 +896,9 @@
       var ex = currentEx();
       var zoomBucket = Math.round(zoom * 2);
 
-      if (state.worldDirty || Math.abs(zoomBucket - this.builtZoomBucket) >= 1 || Math.abs(ex - this.builtEx) > 0.001) {
+      var needRebuild = (this.staticCount === 0) ||
+        (!state.isFlying && (state.worldDirty || Math.abs(zoomBucket - this.builtZoomBucket) >= 1 || Math.abs(ex - this.builtEx) > 0.001));
+      if (needRebuild) {
         this.rebuildStatic(gl, MC, zoom, ex);
       }
 
@@ -1406,10 +1432,12 @@
         links3d: links3d,
         labelFeatures: labelFeatures
       };
-      updateReachLabels();
-      updateReachBox();
-      if (state.tourActive) updateTourHud();
-      markWorldDirty();
+      if (!state.isFlying) {
+        updateReachLabels();
+        updateReachBox();
+        if (state.tourActive) updateTourHud();
+        markWorldDirty();
+      }
     } catch (err) {
       console.warn('[corescope-3d] reach fetch failed', err);
     }
@@ -1501,7 +1529,6 @@
     updateTourHud();
     flyToNode(node, true, function () {
       if (!state.tourActive) return;
-      refreshElevCache();
       updateTourHud();
       state.tourTimer = setTimeout(nextTourStop, 7800);
     });
@@ -1530,6 +1557,11 @@
     state.tourStops = picks;
     state.tourIdx = 0;
     state.tourActive = true;
+    // Pre-warm high-res z=12 DEM & basemap tiles around every tour summit so arrivals never pop!
+    picks.forEach(function (stopNode, i) {
+      var sc = coordinates(stopNode);
+      if (sc) setTimeout(function () { if (state.active) prewarmPointTiles(sc, state.prefs.basemap); }, i * 220);
+    });
     updateTourButton();
     nextTourStop();
   }
@@ -1709,7 +1741,7 @@
     if (['w', 'a', 's', 'd', 'q', 'e', 'r', 'f', ' ', 'shift', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].indexOf(key) !== -1) {
       state.keys[key] = true;
       if (!state.flight || !state.flight.active) {
-        stopGlide();
+        stopGlide(true);
         stopOrbit();
         stopTour();
         if (!state.wasdRaf) state.wasdRaf = requestAnimationFrame(wasdStep);
@@ -1868,18 +1900,26 @@
     state.map.setLayoutProperty('cs3d-node-labels', 'visibility', state.prefs.labelsEnabled ? 'visible' : 'none');
   }
 
-  function stopGlide() {
+  function stopGlide(restoreClamp) {
     state.flyToken++;
     state.isFlying = false;
     if (state.glideRaf) { cancelAnimationFrame(state.glideRaf); state.glideRaf = null; }
+    if (restoreClamp && state.map && typeof state.map.setCenterClampedToGround === 'function') {
+      try { state.map.setCenterClampedToGround(true); } catch (_) {}
+    }
   }
 
-  // Smooth native MapLibre 60 FPS aerial arc glide with explicit center elevation (zero terrain bumps!) & continuous rotation
+  // Smooth native MapLibre 60 FPS aerial arc glide with centerClampedToGround=false (zero terrain jumping!) & C1-smooth takeoff/touchdown
   function glideTo(targetLng, targetLat, targetZoom, targetPitch, targetBearing, durationMs, onDone, keepRotating, targetElevRaw) {
     if (!state.map) return;
-    stopGlide();
+    stopGlide(false);
     var myToken = state.flyToken;
     state.isFlying = true;
+
+    // Crucial in MapLibre GL JS: disable ground-clamping so jumpTo({ elevation }) is honored instead of snapping to valleys/ridges!
+    if (typeof state.map.setCenterClampedToGround === 'function') {
+      try { state.map.setCenterClampedToGround(false); } catch (_) {}
+    }
 
     var ex = currentEx();
     var startC = state.map.getCenter();
@@ -1900,9 +1940,9 @@
     if (!isFinite(endElev)) endElev = startElev;
 
     var distKm = haversine([startLng, startLat], [targetLng, targetLat]) / 1000;
-    var zoomDip = Math.min(2.0, Math.max(0.85, distKm / 20));
+    var zoomDip = Math.min(2.1, Math.max(0.85, distKm / 20));
     var pitchDip = Math.min(16, Math.max(6, distKm * 0.35));
-    var elevArcM = Math.min(1200, Math.max(250, distKm * 18)) * ex;
+    var elevArcM = Math.min(1300, Math.max(260, distKm * 20)) * ex;
     var startTs = 0;
 
     function step(ts) {
@@ -1911,11 +1951,21 @@
       if (!startTs) startTs = ts;
       var elapsedMs = ts - startTs;
       var rawT = Math.min(1, elapsedMs / Math.max(250, durationMs));
-      // Smooth quintic ease-in-out (zero jerk at start and arrival!)
+      // Smooth quintic ease-in-out (zero velocity & zero acceleration at both start and arrival!)
       var e = rawT < 0.5
         ? 16 * rawT * rawT * rawT * rawT * rawT
         : 1 - Math.pow(-2 * rawT + 2, 5) / 2;
-      var arc = Math.sin(Math.PI * rawT);
+      // sin^2(pi * t) has ZERO derivative at both t=0 AND t=1 (prevents abrupt zoom/pitch/alt slam on arrival!)
+      var s = Math.sin(Math.PI * rawT);
+      var arc = s * s;
+
+      // Gently converge endElev toward freshly loaded high-res DEM tiles as we approach target
+      if (rawT > 0.35 && rawT < 0.96) {
+        var freshRaw = rawGroundElevation([targetLng, targetLat]);
+        if (freshRaw != null && freshRaw > 0) {
+          endElev += (freshRaw * ex - endElev) * 0.08;
+        }
+      }
 
       var curLng = startLng + (targetLng - startLng) * e;
       var curLat = startLat + (targetLat - startLat) * e;
@@ -1931,7 +1981,8 @@
         zoom: curZoom,
         pitch: curPitch,
         bearing: curBearing,
-        elevation: curElev
+        elevation: curElev,
+        freezeElevation: true
       });
 
       if (rawT < 1) {
@@ -1952,9 +2003,10 @@
     stopOrbit();
     if (state.flight && state.flight.active) stopFlight();
 
+    prewarmPointTiles(coord, state.prefs.basemap);
+
     var key = nodeKey(node);
     state.focusedKey = key || null;
-    markWorldDirty();
     var role = String(node.role || '').toLowerCase();
     if (role === 'repeater' && key) {
       loadRepeaterReach(key, node.name || key.slice(0, 10), coord);
@@ -1963,8 +2015,8 @@
     var cur = state.map.getCenter();
     var distKm = haversine([cur.lng, cur.lat], coord) / 1000;
     var duration = fromTour
-      ? Math.max(2800, Math.min(4800, Math.round(2200 + distKm * 42)))
-      : Math.max(1600, Math.min(3200, Math.round(1300 + distKm * 30)));
+      ? Math.max(3000, Math.min(5000, Math.round(2400 + distKm * 44)))
+      : Math.max(1800, Math.min(3400, Math.round(1400 + distKm * 32)));
     var targetZoom = fromTour ? 12.75 : Math.max(Math.min(state.map.getZoom(), 13.4), 12.65);
     var targetPitch = 74;
     var targetElevRaw = cachedNodeElev(key, coord);
@@ -1973,7 +2025,15 @@
       if (!state.active || !state.map) return;
       if (state.flight && state.flight.active) return;
       startOrbit(endTs);
-      setTimeout(function () { if (state.active) refreshElevCache(true); }, 180);
+      // Apply deferred Reach links & VBO rebuild smoothly 120ms AFTER touchdown so landing is 100% stutter-free
+      setTimeout(function () {
+        if (!state.active || state.isFlying) return;
+        updateReachLabels();
+        updateReachBox();
+        if (state.tourActive) updateTourHud();
+        markWorldDirty();
+      }, 120);
+      setTimeout(function () { if (state.active && !state.isFlying) refreshElevCache(true); }, 450);
       if (typeof onArrived === 'function') onArrived();
     }, true, targetElevRaw);
   }
@@ -2929,7 +2989,7 @@
 
       state.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
       ['dragstart', 'mousedown', 'touchstart', 'wheel'].forEach(function (ev) {
-        state.map.on(ev, function () { stopGlide(); stopOrbit(); stopTour(); });
+        state.map.on(ev, function () { stopGlide(true); stopOrbit(); stopTour(); });
       });
       state.map.once('style.load', function () { makeLayers(); });
       state.map.on('load', function () {
