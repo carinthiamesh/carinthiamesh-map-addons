@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.9';
+  var BRIDGE_VERSION = '2026-12-16.10';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -461,13 +461,13 @@
 
   function cachedNodeElev(key, coord) {
     var v = state.elevCache.get(key);
-    if (v != null && isFinite(v)) return v;
+    if (v != null && isFinite(v) && v > 0) return v;
     var raw = rawGroundElevation(coord);
-    if (raw != null && raw !== 0) {
+    if (raw != null && raw > 0) {
       state.elevCache.set(key, raw);
       return raw;
     }
-    return raw != null ? raw : 0;
+    return v != null && isFinite(v) ? v : (raw != null ? raw : 0);
   }
 
   function markWorldDirty() {
@@ -505,12 +505,14 @@
     var checked = 0;
 
     state.nodes.forEach(function (node, key) {
-      if (checked >= 220) return;
+      var r = String(node.role || '').toLowerCase();
+      var isFixed = (r === 'repeater' || r === 'room');
+      if (!isFixed && checked >= 260) return;
       var c = coordinates(node);
       if (!c || c[0] < minLng || c[0] > maxLng || c[1] < minLat || c[1] > maxLat) return;
-      checked++;
+      if (!isFixed) checked++;
       var raw = rawGroundElevation(c);
-      if (raw != null && (raw !== 0 || !state.elevCache.has(key))) {
+      if (raw != null && raw > 0) {
         var prev = state.elevCache.get(key);
         if (prev == null || Math.abs(prev - raw) > 2.0) {
           state.elevCache.set(key, raw);
@@ -902,11 +904,11 @@
       var towerR = 28 * scaleFactor * mScale;
 
       var verts = [];
-      var maxTowers = isMobileViewport() ? 260 : 520;
+      var maxTowers = isMobileViewport() ? 600 : 1400;
       var drawn = 0;
 
-      // 1. 3D Towers & Pins (built once into GPU STATIC_DRAW VBO -> 0 per-frame JS overhead!)
-      state.nodes.forEach(function (node) {
+      // 1. 3D Towers & Pins: ALWAYS draw all repeaters & rooms first so no radio tower is ever clipped by the cap!
+      function emitNodeTower(node) {
         if (drawn >= maxTowers) return;
         var c = coordinates(node);
         if (!c) return;
@@ -920,6 +922,14 @@
         var isFocused = Boolean(state.focusedKey && key === state.focusedKey);
         pushTower(verts, rel, towerR, towerH, rgb, role === 'repeater', isFocused);
         drawn++;
+      }
+      state.nodes.forEach(function (node) {
+        var r = String(node.role || '').toLowerCase();
+        if (r === 'repeater' || r === 'room') emitNodeTower(node);
+      });
+      state.nodes.forEach(function (node) {
+        var r = String(node.role || '').toLowerCase();
+        if (r !== 'repeater' && r !== 'room') emitNodeTower(node);
       });
 
       // 2. Straight 3D Reach Beams (1 razor-sharp straight segment mast-to-mast!)
@@ -2588,6 +2598,44 @@
         encoding: 'terrarium'
       });
     }
+    // On Dark vector basemap ONLY: use a SEPARATE raster-dem source for hillshade (zero terrain flicker + deep alpine relief!)
+    if (state.prefs.basemap === 'dark') {
+      if (!state.map.getSource('cs3d-hillshade-dem')) {
+        state.map.addSource('cs3d-hillshade-dem', {
+          type: 'raster-dem',
+          tiles: [TERRAIN_TILES],
+          tileSize: 256,
+          minzoom: 0,
+          maxzoom: 12,
+          encoding: 'terrarium'
+        });
+      }
+      if (!state.map.getLayer('cs3d-hillshade')) {
+        // Insert below roads/labels so dark vector map stays crisp while mountains get dramatic 3D depth!
+        var firstSymbol = null;
+        try {
+          var styleLayers = (state.map.getStyle() && state.map.getStyle().layers) || [];
+          for (var li = 0; li < styleLayers.length; li++) {
+            if (styleLayers[li].type === 'symbol' || /road|highway|water|boundary/i.test(styleLayers[li].id)) {
+              firstSymbol = styleLayers[li].id;
+              break;
+            }
+          }
+        } catch (_) {}
+        state.map.addLayer({
+          id: 'cs3d-hillshade',
+          type: 'hillshade',
+          source: 'cs3d-hillshade-dem',
+          paint: {
+            'hillshade-exaggeration': 0.72,
+            'hillshade-highlight-color': '#9b8ce0',
+            'hillshade-shadow-color': '#03030a',
+            'hillshade-accent-color': '#2e2459',
+            'hillshade-illumination-direction': 315
+          }
+        }, firstSymbol || undefined);
+      }
+    }
 
     if (!state.terrainEnabled) {
       var enableTerrainNow = function () {
@@ -3106,21 +3154,19 @@
     if (state.tvSweepRaf) { cancelAnimationFrame(state.tvSweepRaf); state.tvSweepRaf = null; }
   }
 
-  // Smooth cinematic pan: eases gently into a slow scenic drift, then eases softly back to a full stop
-  function startTvSweep(durationMs, totalDeg) {
+  // Very calm, continuous scenic drift (~1.8 deg/sec — 4x slower than orbit, smooth & never hectic!)
+  function startTvSweep(degPerSec) {
     stopTvSweep();
     if (!state.tvActive || !state.map) return;
-    var startB = state.map.getBearing();
-    var startTs = 0;
+    var lastTs = 0;
     function step(ts) {
       state.tvSweepRaf = null;
       if (!state.tvActive || !state.map || state.isFlying) return;
-      if (!startTs) startTs = ts;
-      var t = Math.min(1, (ts - startTs) / Math.max(400, durationMs));
-      // Smooth quintic ease-in-out (starts at 0 deg/s, gentle drift in middle, rests cleanly at 0 deg/s)
-      var e = t < 0.5 ? 16 * t * t * t * t * t : 1 - Math.pow(-2 * t + 2, 5) / 2;
-      state.map.setBearing(startB + totalDeg * e);
-      if (t < 1) state.tvSweepRaf = requestAnimationFrame(step);
+      if (!lastTs) lastTs = ts;
+      var dt = Math.min(0.08, (ts - lastTs) / 1000);
+      lastTs = ts;
+      state.map.setBearing(state.map.getBearing() + degPerSec * dt);
+      state.tvSweepRaf = requestAnimationFrame(step);
     }
     state.tvSweepRaf = requestAnimationFrame(step);
   }
@@ -3193,17 +3239,17 @@
 
     stopOrbit();
     stopTvSweep();
-    // Reserve cooldown immediately while gliding + playing + fading + 4.5s calm pause
+    // Reserve cooldown: short 2.4s hold after last hop + 1.4s fade + 3.5s calm pause (no lingering 15s!)
     var estTravelMs = HOP_MS * Math.max(2, route.coords.length - 1);
-    var holdMs = 7000;
-    var pauseAfterFadeMs = 4500;
+    var holdMs = 2400;
+    var pauseAfterFadeMs = 3500;
     state.tvNextReadyAt = Date.now() + 2800 + estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
     state.tvSweepDir = -state.tvSweepDir;
-    var targetBearing = state.map.getBearing() + state.tvSweepDir * 22;
+    var targetBearing = state.map.getBearing() + state.tvSweepDir * 20;
 
     glideTo(midLng, midLat, z, pitch, targetBearing, 2800, function () {
       if (!state.tvActive || !state.active) return;
-      // Step 2: Camera arrives steadily -> launch the complete 3D hop-by-hop arc!
+      // Step 2: Camera is in position -> launch the complete 3D hop-by-hop arc + gentle 1.8 deg/s scenic drift!
       route.rgb = hexRgb(route.hex);
       route.born = performance.now();
       route.pulsed = -1;
@@ -3212,14 +3258,10 @@
       state.routes.push(route);
       if (state.routes.length > MAX_ROUTES) dropRoutes(state.routes.splice(0, state.routes.length - MAX_ROUTES));
       startAnimation();
-      // Brief 1.2s steady lock-on, then one gentle 5.5s scenic drift (+/-16 deg) that eases back to rest
-      var dir = state.tvSweepDir;
-      setTimeout(function () {
-        if (state.tvActive && !state.isFlying) startTvSweep(5500, dir * 16);
-      }, 1200);
+      startTvSweep(state.tvSweepDir * 1.8);
       var totalShowMs = estTravelMs + holdMs + FADE_MS + pauseAfterFadeMs;
       state.tvNextReadyAt = Date.now() + totalShowMs;
-      state.tvIdleTimer = setTimeout(nextTvSummit, totalShowMs + 16000);
+      state.tvIdleTimer = setTimeout(nextTvSummit, totalShowMs + 14000);
       if (state.tvQueueTimer) clearTimeout(state.tvQueueTimer);
       state.tvQueueTimer = setTimeout(function () { state.tvQueueTimer = null; processTvQueue(); }, totalShowMs + 100);
     }, false);
@@ -3291,10 +3333,7 @@
       var dir = state.tvSweepDir;
       glideTo(coord[0], coord[1], 12.2, 62, idleBearing, 3200, function () {
         if (!state.tvActive) return;
-        // One calm 7s Alpine panorama pan (+22 deg), then rest quietly on the view
-        setTimeout(function () {
-          if (state.tvActive && !state.isFlying) startTvSweep(7000, dir * 22);
-        }, 1200);
+        startTvSweep(dir * 1.9);
         state.tvIdleTimer = setTimeout(nextTvSummit, 16000);
       }, false, cachedNodeElev(key, coord));
     }
