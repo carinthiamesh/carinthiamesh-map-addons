@@ -13,12 +13,12 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.12';
+  var BRIDGE_VERSION = '2026-12-16.13';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
   var REFRESH_MS = 45000;
-  var ARC_FRAME_MS = 33;
+  var ARC_FRAME_MS = 16;
   var ORBIT_DEG_PER_SEC = 7.5;
   var PREFS_KEY = 'cs3d_prefs_v4';
   var EARTH_R = 6371000;
@@ -1015,7 +1015,8 @@
       }
 
       var hasFlight = Boolean(state.flight && state.flight.active);
-      if (this.staticCount === 0 && !hasFlight) return;
+      var hasPulses = Boolean(state.prefs.arcsEnabled && state.pulses.length > 0);
+      if (this.staticCount === 0 && !hasFlight && !hasPulses) return;
 
       var matrix = args && args.defaultProjectionData ? args.defaultProjectionData.mainMatrix
         : (args && args.modelViewProjectionMatrix) || args;
@@ -1038,6 +1039,53 @@
         gl.vertexAttribPointer(this.aCol, 4, gl.FLOAT, false, stride, 12);
         gl.uniformMatrix4fv(this.uMat, false, translated(matrix, this.staticOrigin));
         gl.drawArrays(gl.TRIANGLES, 0, this.staticCount);
+      }
+
+      // Draw expanding 3D WebGL Hop Pulse Rings (ZERO GeoJSON setData() / ZERO terrain drape re-bake!)
+      if (hasPulses) {
+        var nowP = performance.now();
+        var pOrigin = this.staticOrigin;
+        var pCenter = state.map.getCenter();
+        var pmScale = MC.fromLngLat([pCenter.lng, pCenter.lat], 0).meterInMercatorCoordinateUnits();
+        var pScaleFactor = Math.max(0.8, Math.min(6.0, Math.pow(2, 11.4 - zoom) * 0.8));
+        var pVerts = [];
+        var segs = 16;
+        for (var pi = 0; pi < state.pulses.length; pi++) {
+          var p = state.pulses[pi];
+          var pt = (nowP - p.born) / PULSE_MS;
+          if (pt < 0 || pt >= 1) continue;
+          var pease = 1 - Math.pow(1 - pt, 3);
+          var pRgb = p.rgb || (p.rgb = hexRgb(p.hex));
+          var pAlpha = (1 - pt) * 0.85;
+          var pElev = (p.elev != null ? p.elev : (p.elev = groundElevation(p.coord) + 35)) * ex;
+          var pm = MC.fromLngLat(p.coord, pElev);
+          var px = pm.x - pOrigin[0], py = pm.y - pOrigin[1], pz = pm.z - pOrigin[2];
+          var rOut = (140 + 780 * pease) * pScaleFactor * pmScale;
+          var rIn = Math.max(0, rOut - 75 * pScaleFactor * pmScale);
+          var col = [pRgb[0], pRgb[1], pRgb[2], pAlpha];
+          for (var si = 0; si < segs; si++) {
+            var a0 = (si / segs) * Math.PI * 2;
+            var a1 = ((si + 1) / segs) * Math.PI * 2;
+            var c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
+            pushQuad(pVerts,
+              [px + c0 * rIn, py + s0 * rIn, pz],
+              [px + c0 * rOut, py + s0 * rOut, pz],
+              [px + c1 * rOut, py + s1 * rOut, pz],
+              [px + c1 * rIn, py + s1 * rIn, pz],
+              col
+            );
+          }
+        }
+        if (pVerts.length > 0) {
+          gl.disable(gl.DEPTH_TEST);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this.dynBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pVerts), gl.DYNAMIC_DRAW);
+          gl.vertexAttribPointer(this.aPos, 3, gl.FLOAT, false, stride, 0);
+          gl.vertexAttribPointer(this.aCol, 4, gl.FLOAT, false, stride, 12);
+          gl.uniformMatrix4fv(this.uMat, false, translated(matrix, pOrigin));
+          gl.drawArrays(gl.TRIANGLES, 0, pVerts.length / 7);
+          gl.enable(gl.DEPTH_TEST);
+        }
       }
 
       // Draw Paper-Plane + trail ONLY when actively flying
@@ -1452,13 +1500,8 @@
       return true;
     });
     if (finished.length) dropRoutes(finished);
-    var src = state.map.getSource('cs3d-pulses');
-    if (src && (state.pulses.length > 0 || state._hadPulses)) {
-      if (!state._lastPulsePush || now - state._lastPulsePush > 65 || state.pulses.length === 0) {
-        state._lastPulsePush = now;
-        src.setData(pulseFeatures(now));
-        state._hadPulses = state.pulses.length > 0;
-      }
+    if (state.pulses.length > 0) {
+      state.pulses = state.pulses.filter(function (p) { return (now - p.born) < PULSE_MS; });
     }
     state.map.triggerRepaint();
     if (state.routes.length || state.pulses.length) state.raf = requestAnimationFrame(tick);
@@ -1670,30 +1713,37 @@
 
   // ---- 360° Orbit & Carinthia Summit Tour --------------------------------
   function stopOrbit() {
-    if (!state.orbitActive && !state.orbitRaf) return;
+    if (!state.orbitActive && !state.orbitRaf && !state.orbitTimer) return;
     state.orbitActive = false;
     state.orbitTarget = null;
     if (state.orbitRaf) { cancelAnimationFrame(state.orbitRaf); state.orbitRaf = null; }
+    if (state.orbitTimer) { clearTimeout(state.orbitTimer); state.orbitTimer = null; }
+    if (state.map && !state.isFlying && typeof state.map.stop === 'function') {
+      try { state.map.stop(); } catch (_) {}
+    }
     updateOrbitButton();
   }
 
-  function orbitStep(ts) {
-    state.orbitRaf = null;
-    if (!state.orbitActive || !state.map || document.hidden) return;
-    if (!state.orbitLastTs) state.orbitLastTs = ts;
-    var dt = Math.min(0.08, (ts - state.orbitLastTs) / 1000);
-    state.orbitLastTs = ts;
-    state.map.setBearing(state.map.getBearing() + ORBIT_DEG_PER_SEC * dt);
-    state.orbitRaf = requestAnimationFrame(orbitStep);
+  // Native GPU-paced continuous orbit via linear easeTo() -> ZERO 60Hz setBearing()/moveend/symbol-layout thrashing!
+  function kickOrbitEase() {
+    if (!state.orbitActive || !state.map || state.isFlying || document.hidden) return;
+    var dur = Math.round((360 / ORBIT_DEG_PER_SEC) * 1000);
+    state.map.easeTo({
+      bearing: state.map.getBearing() + 360,
+      duration: dur,
+      essential: true,
+      freezeElevation: true,
+      easing: function (t) { return t; }
+    });
+    if (state.orbitTimer) clearTimeout(state.orbitTimer);
+    state.orbitTimer = setTimeout(kickOrbitEase, dur - 80);
   }
 
   function startOrbit(startTs) {
     if (!state.map) return;
     if (state.flight && state.flight.active) stopFlight();
     state.orbitActive = true;
-    state.orbitLastTs = (typeof startTs === 'number' && startTs > 0) ? startTs : 0;
-    if (!startTs && state.map.getPitch() < 55) state.map.easeTo({ pitch: 72, duration: 450 });
-    if (!state.orbitRaf) state.orbitRaf = requestAnimationFrame(orbitStep);
+    kickOrbitEase();
     updateOrbitButton();
   }
 
@@ -3139,23 +3189,25 @@
 
   function stopTvSweep() {
     if (state.tvSweepRaf) { cancelAnimationFrame(state.tvSweepRaf); state.tvSweepRaf = null; }
+    if (state.tvSweepTimer) { clearTimeout(state.tvSweepTimer); state.tvSweepTimer = null; }
   }
 
-  // Very calm, continuous scenic drift (~1.8 deg/sec — seamless handoff from glideTo just like Tour!)
-  function startTvSweep(degPerSec, startTs) {
+  // Native GPU-paced continuous 1.8 deg/sec TV drift via linear easeTo() -> ZERO 60Hz setBearing()/moveend lag!
+  function startTvSweep(degPerSec) {
     stopTvSweep();
-    if (!state.tvActive || !state.map) return;
-    var lastTs = (typeof startTs === 'number' && startTs > 0) ? startTs : 0;
-    function step(ts) {
-      state.tvSweepRaf = null;
-      if (!state.tvActive || !state.map || state.isFlying) return;
-      if (!lastTs) lastTs = ts;
-      var dt = Math.min(0.08, (ts - lastTs) / 1000);
-      lastTs = ts;
-      state.map.setBearing(state.map.getBearing() + degPerSec * dt);
-      state.tvSweepRaf = requestAnimationFrame(step);
-    }
-    state.tvSweepRaf = requestAnimationFrame(step);
+    if (!state.tvActive || !state.map || state.isFlying || !degPerSec) return;
+    var spanDeg = degPerSec > 0 ? 180 : -180;
+    var dur = Math.round((Math.abs(spanDeg) / Math.abs(degPerSec)) * 1000);
+    state.map.easeTo({
+      bearing: state.map.getBearing() + spanDeg,
+      duration: dur,
+      essential: true,
+      freezeElevation: true,
+      easing: function (t) { return t; }
+    });
+    state.tvSweepTimer = setTimeout(function () {
+      if (state.tvActive && !state.isFlying) startTvSweep(degPerSec);
+    }, dur - 100);
   }
 
   function playTvChoreographedRoute(pkt, route) {
