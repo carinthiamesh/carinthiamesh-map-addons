@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.19';
+  var BRIDGE_VERSION = '2026-12-16.20';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -28,13 +28,20 @@
     return window.innerWidth <= 680;
   }
 
-  function isLowPowerDevice() {
+  function detectDefaultLowPower() {
     if (isMobileViewport()) return true;
     var isTouchMobile = /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent || '');
     if (!isTouchMobile) return false;
     var cores = Number(navigator.hardwareConcurrency || 8);
     var mem = Number(navigator.deviceMemory || 8);
     return (cores > 0 && cores <= 6) || (mem > 0 && mem <= 4);
+  }
+
+  function isLowPowerDevice() {
+    if (state && state.prefs && typeof state.prefs.lowPower === 'boolean') {
+      return state.prefs.lowPower;
+    }
+    return detectDefaultLowPower();
   }
 
   var MOODS = {
@@ -121,6 +128,7 @@
         arcsEnabled: (p && typeof p.arcsEnabled === 'boolean') ? p.arcsEnabled : true,
         labelsEnabled: (p && typeof p.labelsEnabled === 'boolean') ? p.labelsEnabled : true,
         schemaCheck: (p && typeof p.schemaCheck === 'boolean') ? p.schemaCheck : false,
+        lowPower: (p && typeof p.lowPower === 'boolean') ? p.lowPower : detectDefaultLowPower(),
         roleFilter: (p && typeof p.roleFilter === 'string') ? p.roleFilter : 'all',
         collapsed: (p && typeof p.collapsed === 'boolean') ? p.collapsed : defaultCollapsed
       };
@@ -132,6 +140,7 @@
         arcsEnabled: true,
         labelsEnabled: true,
         schemaCheck: false,
+        lowPower: detectDefaultLowPower(),
         roleFilter: 'all',
         collapsed: defaultCollapsed
       };
@@ -3718,6 +3727,7 @@
             '<label class="cs3d-toggle-row"><span>Node-Namen anzeigen</span><input type="checkbox" data-cs3d-labels ' + (state.prefs.labelsEnabled ? 'checked' : '') + '></label>' +
             '<label class="cs3d-toggle-row"><span>Namensschema prüfen (AT-XX)</span><input type="checkbox" data-cs3d-schema ' + (state.prefs.schemaCheck ? 'checked' : '') + '></label>' +
             '<div class="cs3d-schema-stats" data-cs3d-schema-stats></div>' +
+            '<label class="cs3d-toggle-row" title="Reduziert Pixel-Dichte & Gelände-Detail für ältere Tablets/Handys"><span>Performance-Modus (Tablets)</span><input type="checkbox" data-cs3d-lowpower ' + (state.prefs.lowPower ? 'checked' : '') + '></label>' +
             '<button type="button" class="cs3d-btn" data-cs3d-precache>Kärnten-Kacheln cachen (~25 MB)</button>' +
           '</div>' +
         '</details>' +
@@ -3777,6 +3787,17 @@
         savePrefs();
         updateSchemaStats();
         updateSource();
+      });
+    }
+    var lpChk = dock.querySelector('[data-cs3d-lowpower]');
+    if (lpChk) {
+      lpChk.addEventListener('change', function (e) {
+        state.prefs.lowPower = Boolean(e.target.checked);
+        savePrefs();
+        // Apply immediately by rebuilding the 3D style/canvas cleanly
+        var curPage = state.page || '3d';
+        deactivate(true);
+        setTimeout(function () { activate(curPage); }, 60);
       });
     }
     var arcsChk = dock.querySelector('[data-cs3d-arcs]');
