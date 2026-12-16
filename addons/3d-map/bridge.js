@@ -13,7 +13,7 @@
 (function () {
   'use strict';
 
-  var BRIDGE_VERSION = '2026-12-16.2';
+  var BRIDGE_VERSION = '2026-12-16.3';
   var PRELOAD_KEY = 'cs3d_carinthia_cached_v1';
   var TERRAIN_TILES = '/addons/3d/terrain/{z}/{x}/{y}.png';
   var NODE_LIMIT = 2000;
@@ -3110,8 +3110,22 @@
     ensurePicker();
   }
 
+  function syncPageTitle() {
+    var page = currentPage();
+    if (page === '3d') {
+      if (document.title !== '3D Geländekarte — CarinthiaMesh') {
+        document.title = '3D Geländekarte — CarinthiaMesh';
+      }
+    } else if (page === 'demo') {
+      if (document.title !== 'MeshCore 3D Demo — CarinthiaMesh') {
+        document.title = 'MeshCore 3D Demo — CarinthiaMesh';
+      }
+    }
+  }
+
   function observe() {
     ensureNavbarLink();
+    syncPageTitle();
     var page = currentPage();
     if (page === 'demo') {
       if (state.active) deactivate(true);
@@ -3141,7 +3155,11 @@
     if (!document.hidden && state.active && (state.routes.length || state.pulses.length)) startAnimation();
   });
 
-  window.addEventListener('hashchange', function () { setTimeout(observe, 50); });
+  window.addEventListener('hashchange', function () { syncPageTitle(); setTimeout(observe, 50); });
+  var titleEl = document.querySelector('title');
+  if (titleEl && typeof MutationObserver === 'function') {
+    new MutationObserver(syncPageTitle).observe(titleEl, { childList: true, characterData: true, subtree: true });
+  }
   var rootTarget = document.getElementById('app') || document.getElementById('root') || document.body;
   if (rootTarget && typeof MutationObserver === 'function') {
     new MutationObserver(scheduleObserve).observe(rootTarget, { childList: true, subtree: true });
